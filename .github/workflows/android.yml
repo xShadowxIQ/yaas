@@ -52,10 +52,16 @@ jobs:
       - name: Setup Android SDK + NDK
         uses: android-actions/setup-android@v3
         with:
-          ndk-version: r27c
-          ndk-install-path: ${{ runner.temp }}/android-ndk
-        env:
-          ANDROID_NDK_HOME: ${{ runner.temp }}/android-ndk
+          cmdline-tools-version: 12266719
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: true
+          packages: platform-tools
+
+      - name: Install NDK r27c
+        run: |
+          sdkmanager --install "ndk;27.2.12479018" --channel=3
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> $GITHUB_PATH
 
       - name: Accept Android licenses
         run: |
