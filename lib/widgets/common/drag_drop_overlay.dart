@@ -132,6 +132,10 @@ class _DragDropOverlayState extends State<DragDropOverlay> {
 
   @override
   Widget build(BuildContext context) {
+    // `desktop_drop` has no Android implementation - the overlay is a no-op.
+    if (Platform.isAndroid) {
+      return widget.child;
+    }
     return Consumer<DeviceState>(
       builder: (context, deviceState, _) {
         final l10n = AppLocalizations.of(context);

@@ -81,13 +81,16 @@ void main() async {
 
   try {
     await FilePicker.skipEntitlementsChecks();
-    await DesktopWindow.setMinWindowSize(const Size(800, 650));
+    // Desktop-only plugins: they have no Android implementation.
+    if (!Platform.isAndroid) {
+      await DesktopWindow.setMinWindowSize(const Size(800, 650));
 
-    VideoPlayerMediaKit.ensureInitialized(
-      macOS: true,
-      windows: true,
-      linux: true,
-    );
+      VideoPlayerMediaKit.ensureInitialized(
+        macOS: true,
+        windows: true,
+        linux: true,
+      );
+    }
   } catch (error, stackTrace) {
     _logStartupStderr(
       '[YAAS] Pre-runApp plugin initialization failed: $error\n$stackTrace',

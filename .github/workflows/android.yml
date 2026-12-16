@@ -1,0 +1,92 @@
+name: Android Build
+
+on:
+  push:
+    branches: [feature/android-port]
+  workflow_dispatch:
+
+jobs:
+  android:
+    name: Build Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      FLUTTER_VERSION: "3.47.0"
+      RINF_CLI_VERSION: "8.10.1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          build-warnings: ""
+          components: rust-src
+
+      - name: Install rinf_cli
+        uses: baptiste0928/cargo-install@v3
+        with:
+          crate: rinf_cli
+          version: ${{ env.RINF_CLI_VERSION }}
+          locked: true
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk
+
+      - name: Setup Android SDK + NDK
+        uses: android-actions/setup-android@v3
+        with:
+          ndk-version: r27c
+          ndk-install-path: ${{ runner.temp }}/android-ndk
+        env:
+          ANDROID_NDK_HOME: ${{ runner.temp }}/android-ndk
+
+      - name: Accept Android licenses
+        run: |
+          yes | sdkmanager --licenses
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+
+      - name: Flutter pub get
+        run: flutter pub get --enforce-lockfile
+
+      - name: Generate Android scaffolding (latest Flutter template)
+        run: |
+          flutter create --platforms=android \
+            --org io.github.skrimix.yaas \
+            --project-name yaas \
+            .
+          ls -la android/
+
+      - name: rinf gen (generates Dart bindings + builds Rust lib for Android)
+        run: |
+          rinf gen
+          # rinf builds the native lib via cargo-ndk internally
+
+      - name: Build release APK
+        run: |
+          flutter build apk --release
+          ls -la build/app/outputs/flutter-apk/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yaas-android-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 30

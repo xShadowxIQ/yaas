@@ -378,7 +378,14 @@ fn resolve_app_dir(portable_mode: bool) -> PathBuf {
         }
     }
 
-    let data_dir = dirs::data_dir().expect("Failed to get data directory");
+    // `dirs` cannot resolve a home directory on Android, so allow an explicit
+    // override and fall back to the process working directory.
+    let data_dir = std::env::var("YAAS_DATA_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::data_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
     if cfg!(target_os = "macos") {
         data_dir.join("io.github.skrimix.yaas")
     } else {
