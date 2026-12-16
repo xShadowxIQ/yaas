@@ -214,6 +214,11 @@ impl RcloneCli {
         #[cfg(target_os = "windows")]
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
 
+        #[cfg(target_os = "android")]
+        {
+            // No special flags needed on Android
+        }
+
         if let Some(proxy) = &self.sys_proxy {
             trace!(proxy, "Using system proxy");
             command.env("http_proxy", proxy);

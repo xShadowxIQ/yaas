@@ -64,6 +64,20 @@ pub(super) fn check_appimage(package: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+pub(super) fn check_apk(package: &Path) -> Result<()> {
+    // Basic APK verification: must be a ZIP with AndroidManifest.xml
+    use zip::ZipArchive;
+    let file = fs::File::open(package)
+        .with_context(|| format!("Failed to open APK: {}", package.display()))?;
+    let mut zip = ZipArchive::new(file).context("Invalid APK (not a ZIP)")?;
+    ensure!(
+        zip.by_name("AndroidManifest.xml").is_ok(),
+        "APK missing AndroidManifest.xml"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;

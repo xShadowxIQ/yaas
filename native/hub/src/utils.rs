@@ -67,7 +67,24 @@ pub(crate) fn resolve_binary_path(custom_path: Option<&str>, base_name: &str) ->
         return Ok(found);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "android")]
+    {
+        // Android: binaries bundled in APK native libs or /data/local/tmp
+        if let Ok(bin_dir) = env::var("YAAS_BIN_DIR")
+            && !bin_dir.is_empty()
+        {
+            let bin_dir = Path::new(&bin_dir);
+            if let Some(found) = try_in_dir(bin_dir, base_name) {
+                return Ok(found);
+            }
+        }
+        // Fallback to common sideload location
+        if let Some(found) = try_in_dir(Path::new("/data/local/tmp"), base_name) {
+            return Ok(found);
+        }
+    }
+
+#[cfg(target_os = "linux")]
     {
         if let Ok(app_dir) = env::var("APPDIR")
             && !app_dir.is_empty()

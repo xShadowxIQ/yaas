@@ -27,7 +27,13 @@ fn casting_exe_relative() -> &'static str {
     "Casting/Casting.exe"
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "android")]
+fn casting_exe_relative() -> &'static str {
+    // Casting is desktop-only; return a path that will fail the is_file() check
+    "Casting/Casting"
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
 fn casting_exe_relative() -> &'static str {
     "Casting/Casting"
 }
@@ -139,6 +145,17 @@ impl CastingManager {
             }
             panic!("DownloadCastingBundleRequest receiver closed");
         });
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) async fn start_casting(
+        app_dir: &Path,
+        adb_path: &Path,
+        device_serial: &str,
+        wireless: bool,
+    ) -> Result<()> {
+        // Casting is desktop-only (requires external Casting executable)
+        bail!("Casting is not supported on Android");
     }
 
     #[cfg(target_os = "windows")]
