@@ -80,6 +80,16 @@ jobs:
             .
           ls -la android/
 
+      - name: Patch generated Gradle for Kotlin 2.2.21 availability
+        run: |
+          # The generated template may request Kotlin 2.2.21 which isn't published yet.
+          # Add mavenCentral() to plugin repositories and fallback to a known-good version.
+          sed -i '1a pluginManagement {\n  repositories {\n    gradlePluginPortal()\n    mavenCentral()\n    google()\n  }\n}' android/settings.gradle.kts
+          # Also ensure the Android Gradle Plugin version is compatible
+          sed -i 's/id("com.android.application") version "[^"]*" apply false/id("com.android.application") version "8.7.2" apply false/' android/settings.gradle.kts
+          sed -i 's/id("org.jetbrains.kotlin.android") version "[^"]*" apply false/id("org.jetbrains.kotlin.android") version "2.1.20" apply false/' android/settings.gradle.kts
+          cat android/settings.gradle.kts
+
       - name: rinf gen (generates Dart bindings + builds Rust lib for Android)
         run: |
           rinf gen
