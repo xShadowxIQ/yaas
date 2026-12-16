@@ -161,16 +161,6 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "android")]
-mod platform {
-    use anyhow::Result;
-
-    /// Android has no system-wide proxy configuration exposed to apps.
-    pub(super) fn read_proxy() -> Result<Option<String>> {
-        Ok(None)
-    }
-}
-
 #[cfg(target_os = "linux")]
 mod platform {
     use std::{env, io, process::Command};
