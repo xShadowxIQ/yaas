@@ -96,6 +96,9 @@ jobs:
           # manifests, so a RELEASE build ships without network access.
           # The YAAS core needs: HTTP(S) to the source server, and mDNS
           # multicast for local Meta Quest device discovery.
+          # For downloads: FOREGROUND_SERVICE + FOREGROUND_SERVICE_DATA_SYNC
+          # (Android 14+) + POST_NOTIFICATIONS (Android 13+) for the ongoing
+          # download notification that keeps the process alive.
           MANIFEST=android/app/src/main/AndroidManifest.xml
           python3 - "$MANIFEST" <<'PYEOF'
           import re, sys
@@ -105,6 +108,11 @@ jobs:
               ("android.permission.INTERNET", None),
               ("android.permission.ACCESS_WIFI_STATE", None),
               ("android.permission.CHANGE_WIFI_MULTICAST_STATE", None),
+              ("android.permission.FOREGROUND_SERVICE", None),
+              ("android.permission.FOREGROUND_SERVICE_DATA_SYNC", None),
+              ("android.permission.POST_NOTIFICATIONS", None),
+              ("android.permission.WAKE_LOCK", None),
+              ("android.permission.MANAGE_EXTERNAL_STORAGE", None),
           ]
           block = ""
           for name, _ in wanted:
@@ -112,6 +120,14 @@ jobs:
                   block += '    <uses-permission android:name="%s" />\n' % name
           if block:
               text = re.sub(r"(<manifest[^>]*>)", r"\1\n" + block.rstrip("\n"), text, count=1)
+          # Also add the foreground service declaration inside <application>
+          if 'android:name=".DownloadForegroundService"' not in text:
+              text = re.sub(
+                  r"(<application[^>]*>)",
+                  r"\1\n        <service android:name=".DownloadForegroundService" android:foregroundServiceType="dataSync" android:exported="false" />",
+                  text,
+                  count=1
+              )
           # NOTE: the Impeller opt-out (EnableImpeller=false) is deliberately
           # NOT set. It is deprecated in Flutter 3.47 ("Impeller opt-out
           # deprecated" -> "[Action Required]") and Impeller is the supported

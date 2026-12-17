@@ -9,6 +9,7 @@
     "navSettings": "Настройки",
     "navLogs": "Журнал",
     "navAbout": "О программе",
+  "navMore": "Ещё",
     "buildChannelStable": "Стабильный выпуск",
     "buildChannelNightly": "Ночная сборка",
     "buildChannelDevelopment": "Сборка для разработки",

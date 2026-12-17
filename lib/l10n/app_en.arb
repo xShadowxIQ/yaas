@@ -9,6 +9,7 @@
     "navSettings": "Settings",
     "navLogs": "Logs",
     "navAbout": "About",
+  "navMore": "More",
     "buildChannelStable": "Stable release",
     "buildChannelNightly": "Nightly build",
     "buildChannelDevelopment": "Development build",

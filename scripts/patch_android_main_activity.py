@@ -1,38 +1,310 @@
 #!/usr/bin/env python3
 """Rewrite the generated Flutter MainActivity.kt for Android.
 
-The Rust core discovers Meta Quest devices over mDNS (_adb._tcp). Android
-drops multicast packets unless the app holds a WifiManager.MulticastLock, so
-without this no device is ever discovered on Android.
-
-The lock is reference-counted and released when the process dies, so
-acquiring it once in onCreate covers the whole app lifetime.
-
-Usage: patch_android_main_activity.py <path/to/MainActivity.kt>
+Adds:
+- WifiManager.MulticastLock for mDNS device discovery
+- Foreground service (DownloadForegroundService) for ongoing downloads
+- MethodChannel "yaas/downloads" for: start/update/stop notifications
+- MethodChannel "yaas/storage" for: pickDirectory (SAF folder picker)
 """
+
 import re
 import sys
 
 KOTLIN_TEMPLATE = '''package {pkg}
 
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.content.Context
-import android.net.wifi.WifiManager
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.database.Cursor
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.IBinder
+import android.os.PowerManager
+import android.provider.DocumentsContract
+import android.util.Log
+import androidx.annotation.NonNull
+import androidx.annotation.Nullable
+import androidx.core.app.NotificationCompat
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
 
+// ============================================================
+// DownloadForegroundService: keeps the process alive while
+// a download is in progress, and shows a progress notification.
+// ============================================================
+class DownloadForegroundService : Service() {{
+    companion object {{
+        private const val CHANNEL_ID = "yaas_downloads"
+        private const val NOTIFICATION_ID = 1
+        private const val TAG = "YaasDownloadService"
+    }}
+
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    override fun onCreate() {{
+        super.onCreate()
+        createNotificationChannel()
+    }}
+
+    private fun createNotificationChannel() {{
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "YAAS Downloads",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {{
+                description = "Shows progress of YAAS downloads"
+                enableLights(false)
+                enableVibration(false)
+                setShowBadge(false)
+            }}
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.createNotificationChannel(channel)
+        }}
+    }}
+
+    private fun buildNotification(progress: Int, title: String, text: String): Notification {{
+        val intent = Intent(this, MainActivity::class.java).apply {{
+            action = Intent.ACTION_MAIN
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+        }}
+        val pendingIntent = PendingIntent.getActivity(
+            this, 0, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setSmallIcon(io.flutter.embedding.android.R.drawable.ic_launcher_foreground)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(100, progress, progress < 0)
+            .setCategory(NotificationCompat.CATEGORY_DOWNLOAD)
+            .build()
+    }}
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {{
+        val action = intent?.action
+        val progress = intent?.getIntExtra("progress", -1) ?: -1
+        val title = intent?.getStringExtra("title") ?: "Downloading..."
+        val text = intent?.getStringExtra("text") ?: ""
+
+        when (action) {{
+            "START" -> {{
+                acquireWakeLock()
+                val notification = buildNotification(progress, title, text)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {{
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                }} else {{
+                    startForeground(NOTIFICATION_ID, notification)
+                }}
+            }}
+            "UPDATE" -> {{
+                val notification = buildNotification(progress, title, text)
+                val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                manager.notify(NOTIFICATION_ID, notification)
+            }}
+            "STOP" -> {{
+                val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                manager.cancel(NOTIFICATION_ID)
+                releaseWakeLock()
+                stopForeground(true)
+                stopSelf()
+            }}
+        }}
+        return START_NOT_STICKY
+    }}
+
+    private fun acquireWakeLock() {{
+        if (wakeLock == null) {{
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "YaasDownloadWakeLock")
+            wakeLock?.acquire()
+        }}
+    }}
+
+    private fun releaseWakeLock() {{
+        wakeLock?.release()
+        wakeLock = null
+    }}
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {{
+        releaseWakeLock()
+        super.onDestroy()
+    }}
+}}
+
+// ============================================================
+// MainActivity with multicast lock + MethodChannels
+// ============================================================
 class MainActivity : FlutterActivity() {{
+    companion object {{
+        private const val DOWNLOADS_CHANNEL = "yaas/downloads"
+        private const val STORAGE_CHANNEL = "yaas/storage"
+        private const val PICK_DIRECTORY_REQUEST = 4242
+        private const val TAG = "YaasMainActivity"
+    }}
+
+    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
+    private var downloadsChannel: MethodChannel? = null
+    private var storageChannel: MethodChannel? = null
+    private var pendingPickDirectoryResult: MethodChannel.Result? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {{
         super.onCreate(savedInstanceState)
+
         // Keep mDNS device discovery alive: Android drops multicast traffic
         // unless the app holds a multicast lock.
-        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val multicastLock = wifi.createMulticastLock("yaas-mdns")
-        multicastLock.setReferenceCounted(true)
-        multicastLock.acquire()
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+        multicastLock = wifi.createMulticastLock("yaas-mdns")
+        multicastLock?.setReferenceCounted(true)
+        multicastLock?.acquire()
+    }}
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {{
+        super.configureFlutterEngine(flutterEngine)
+
+        // yaas/downloads channel - foreground service for downloads
+        downloadsChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DOWNLOADS_CHANNEL)
+            .setMethodCallHandler {{ call, result ->
+                when (call.method) {{
+                    "startDownloadNotification" -> {{
+                        val progress = call.argument<Int>("progress") ?: -1
+                        val title = call.argument<String>("title") ?: "Downloading..."
+                        val text = call.argument<String>("text") ?: ""
+                        val intent = Intent(this@MainActivity, DownloadForegroundService::class.java).apply {{
+                            action = "START"
+                            putExtra("progress", progress)
+                            putExtra("title", title)
+                            putExtra("text", text)
+                        }}
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                            startForegroundService(intent)
+                        }} else {{
+                            startService(intent)
+                        }}
+                        result.success(true)
+                    }}
+                    "updateDownloadNotification" -> {{
+                        val progress = call.argument<Int>("progress") ?: -1
+                        val title = call.argument<String>("title") ?: "Downloading..."
+                        val text = call.argument<String>("text") ?: ""
+                        val intent = Intent(this@MainActivity, DownloadForegroundService::class.java).apply {{
+                            action = "UPDATE"
+                            putExtra("progress", progress)
+                            putExtra("title", title)
+                            putExtra("text", text)
+                        }}
+                        startService(intent)
+                        result.success(true)
+                    }}
+                    "stopDownloadNotification" -> {{
+                        val intent = Intent(this@MainActivity, DownloadForegroundService::class.java).apply {{
+                            action = "STOP"
+                        }}
+                        startService(intent)
+                        result.success(true)
+                    }}
+                    "isNotificationSupported" -> {{
+                        result.success(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                    }}
+                    else -> result.notImplemented()
+                }}
+            }}
+
+        // yaas/storage channel - SAF folder picker
+        storageChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, STORAGE_CHANNEL)
+            .setMethodCallHandler {{ call, result ->
+                when (call.method) {{
+                    "pickDirectory" -> {{
+                        pendingPickDirectoryResult = result
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {{
+                            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                            // Optionally pre-select a directory
+                            putExtra(DocumentsContract.EXTRA_INITIAL_URI, getInitialPickUri())
+                        }}
+                        startActivityForResult(intent, PICK_DIRECTORY_REQUEST)
+                    }}
+                    "getAppSpecificExternalDir" -> {{
+                        // Returns the app-specific external storage path (no permissions needed)
+                        val path = getExternalFilesDir(null)?.absolutePath
+                        result.success(path)
+                    }}
+                    else -> result.notImplemented()
+                }}
+            }}
+    }}
+
+    private fun getInitialPickUri(): Uri? {{
+        // Start at the public Downloads folder
+        return Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).toUri()
+    }}
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {{
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == PICK_DIRECTORY_REQUEST && pendingPickDirectoryResult != null) {{
+            if (resultCode == Activity.RESULT_OK && data != null) {{
+                val treeUri = data.data
+                if (treeUri != null) {{
+                    // Persist the URI permission
+                    contentResolver.takePersistableUriPermission(
+                        treeUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    )
+
+                    // Try to extract a real filesystem path from the tree URI
+                    val path = getPathFromTreeUri(treeUri)
+                    if (path != null) {{
+                        pendingPickDirectoryResult!!.success(path)
+                    }} else {{
+                        // Return the URI string as fallback - Dart can use it via SAF
+                        pendingPickDirectoryResult!!.success(treeUri.toString())
+                    }}
+                }} else {{
+                    pendingPickDirectoryResult!!.error("no_uri", "No directory selected", null)
+                }}
+            }} else {{
+                pendingPickDirectoryResult!!.error("cancelled", "Directory picker cancelled", null)
+            }}
+            pendingPickDirectoryResult = null
+        }}
+    }}
+
+    /// Attempts to extract a real filesystem path from a SAF tree URI.
+    /// Works for primary external storage (e.g., /storage/emulated/0/Download/...).
+    private fun getPathFromTreeUri(treeUri: Uri): String? {{
+        val docId = DocumentsContract.getTreeDocumentId(treeUri)
+        if (docId.startsWith("primary:")) {{
+            val relativePath = docId.substringAfter("primary:")
+            val externalStorage = Environment.getExternalStorageDirectory().absolutePath
+            return "$externalStorage/$relativePath"
+        }}
+        // For secondary storage volumes, we'd need MANAGE_EXTERNAL_STORAGE
+        // which is a special permission. For now return null to fall back to URI.
+        return null
+    }}
+
+    override fun onDestroy() {{
+        multicastLock?.release()
+        super.onDestroy()
     }}
 }}
 '''
-
 
 def main() -> int:
     if len(sys.argv) != 2:
@@ -42,7 +314,7 @@ def main() -> int:
     with open(path, encoding="utf-8") as handle:
         text = handle.read()
 
-    if "MulticastLock" in text:
+    if "DownloadForegroundService" in text:
         print("already patched:", path)
         return 0
 

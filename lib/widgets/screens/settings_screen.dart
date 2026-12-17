@@ -230,6 +230,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<String?> _pickDirectory(String currentValue, String label) async {
     final l10n = AppLocalizations.of(context);
+
+    // Use native Android SAF picker for better compatibility and permission handling
+    if (Platform.isAndroid) {
+      return _pickDirectoryNative(currentValue, label);
+    }
+
+    // Fallback to file_picker for other platforms
     String? initialDirectory;
     if (currentValue.isNotEmpty && Directory(currentValue).existsSync()) {
       initialDirectory = currentValue;
@@ -239,6 +246,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
       dialogTitle: l10n.selectLabelDirectory(label),
       initialDirectory: initialDirectory,
     );
+  }
+
+  /// Native Android directory picker using Storage Access Framework (SAF).
+  /// Returns a real filesystem path when possible, or a content URI string.
+  Future<String?> _pickDirectoryNative(String currentValue, String label) async {
+    const channel = MethodChannel('yaas/storage');
+    try {
+      final result = await channel.invokeMethod<String>('pickDirectory');
+      if (result != null && result.isNotEmpty) {
+        return result;
+      }
+    } on PlatformException catch (e) {
+      debugPrint('[Settings] Native directory picker error: $e');
+      if (mounted) {
+        final l10n = AppLocalizations.of(context);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(l10n.settingsErrorLoading)),
+        );
+      }
+    }
+    return null;
+  }
+
+  /// Gets the app-specific external storage directory (no permissions needed).
+  /// Useful as a default or fallback on Android.
+  Future<String?> getAppSpecificExternalDir() async {
+    if (!Platform.isAndroid) return null;
+    const channel = MethodChannel('yaas/storage');
+    try {
+      return await channel.invokeMethod<String>('getAppSpecificExternalDir');
+    } on PlatformException {
+      return null;
+    }
   }
 
   Future<void> _launchURL(String url) async {

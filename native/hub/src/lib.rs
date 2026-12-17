@@ -459,6 +459,23 @@ mod android_paths_tests {
     }
 }
 
+/// Returns the app-specific external storage directory on Android.
+///
+/// This is the directory at `/storage/emulated/0/Android/data/<package>/files`
+/// which is visible to the user via file managers and does not require any
+/// special permissions to read/write.
+#[cfg(target_os = "android")]
+fn android_app_external_dir() -> Option<PathBuf> {
+    let raw = std::fs::read_to_string("/proc/self/cmdline").ok()?;
+    let package = raw.trim_end_matches('\0').trim();
+    if package.is_empty() || !package.contains('.') {
+        return None;
+    }
+    // The app-specific external storage path
+    Some(PathBuf::from("/storage/emulated/0/Android/data").join(package).join("files"))
+}
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

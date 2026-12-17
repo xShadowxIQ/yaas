@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../src/bindings/bindings.dart';
 
 class TaskInfo {
@@ -64,6 +65,58 @@ class TaskState extends ChangeNotifier {
   final Map<int, TaskInfo> _tasks = {};
   final int _maxFinishedTasks = 50;
 
+  // Native download notification integration
+  static const MethodChannel _notificationChannel = MethodChannel('yaas/downloads');
+  static bool _notificationSupported = false;
+  static bool _notificationSupportChecked = false;
+  int? _activeDownloadTaskId;
+
+  static Future<void> _ensureNotificationSupport() async {
+    if (!_notificationSupportChecked) {
+      try {
+        _notificationSupported = await _notificationChannel
+            .invokeMethod('isNotificationSupported') ?? false;
+      } on PlatformException {
+        _notificationSupported = false;
+      }
+      _notificationSupportChecked = true;
+    }
+  }
+
+  void _updateDownloadNotification(TaskInfo task) {
+    if (!_notificationSupported || task.kind != TaskKind.download) return;
+
+    if (task.status == TaskStatus.running || task.status == TaskStatus.pending) {
+      _activeDownloadTaskId = task.taskId;
+      _sendStartOrUpdate(task);
+    } else if (task.isFinished && _activeDownloadTaskId == task.taskId) {
+      _sendStop();
+      _activeDownloadTaskId = null;
+    }
+  }
+
+  void _sendStartOrUpdate(TaskInfo task) {
+    final progress = (task.totalProgress * 100).clamp(0, 100).toInt();
+    final title = task.taskName ?? 'Downloading...';
+    final text = task.message.isNotEmpty
+        ? task.message
+        : 'Step ${task.currentStep} of ${task.totalSteps} (${progress}%)';
+
+    _notificationChannel.invokeMethod('startDownloadNotification', {
+      'progress': progress,
+      'title': title,
+      'text': text,
+    }).catchError((error) {
+      debugPrint('[TaskState] Error starting download notification: $error');
+    });
+  }
+
+  void _sendStop() {
+    _notificationChannel.invokeMethod('stopDownloadNotification').catchError((error) {
+      debugPrint('[TaskState] Error stopping download notification: $error');
+    });
+  }
+
   List<TaskInfo> get activeTasks =>
       _tasks.values.where((task) => !task.isFinished).toList();
 
@@ -80,6 +133,7 @@ class TaskState extends ChangeNotifier {
   }
 
   TaskState() {
+    _ensureNotificationSupport();
     TaskProgress.rustSignalStream.listen((event) {
       final progress = event.message;
       final taskId = progress.taskId.toInt();
@@ -135,6 +189,11 @@ class TaskState extends ChangeNotifier {
       }
 
       _cleanupOldTasks();
+      // Update native foreground service notification for download tasks
+      final updatedTask = _tasks[taskId];
+      if (updatedTask != null) {
+        _updateDownloadNotification(updatedTask);
+      }
       notifyListeners();
     });
   }

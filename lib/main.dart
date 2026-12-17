@@ -454,36 +454,22 @@ class _SinglePageState extends State<SinglePage> {
                     ),
                   ],
                 )
-              : Column(
-                  children: [
-                    Expanded(
-                      child: _buildPageBody(
-                        pageIndex,
-                        pageDefinitions,
-                        appState,
-                        _currentPageKey!,
-                      ),
-                    ),
-                    SafeArea(
-                      child: NavigationBar(
-                        selectedIndex: pageIndex,
-                        onDestinationSelected: (index) => setState(
-                          () =>
-                              _currentPageKey = pageDefinitions[index].key,
-                        ),
-                        destinations: destinations
-                            .map(
-                              (d) => NavigationDestination(
-                                icon: d.icon,
-                                label: (d.label is Text)
-                                    ? (d.label as Text).data ?? ''
-                                    : '',
-                              ),
-                            )
-                            .toList(),
-                      ),
-                    ),
-                  ],
+              : _NarrowScaffold(
+                  pageIndex: pageIndex,
+                  pageDefinitions: pageDefinitions,
+                  destinations: destinations,
+                  currentPageKey: _currentPageKey!,
+                  appState: appState,
+                  onDestinationSelected: (index) => setState(
+                    () =>
+                        _currentPageKey = pageDefinitions[index].key,
+                  ),
+                  onMorePressed: () => _showMoreSheet(
+                    context,
+                    pageDefinitions,
+                    pageIndex,
+                    (key) => setState(() => _currentPageKey = key),
+                  ),
                 ),
         );
       },
@@ -526,4 +512,119 @@ class _SinglePageState extends State<SinglePage> {
       ],
     );
   }
+}
+
+/// Narrow-screen scaffold with 4 primary destinations + "More" overflow.
+class _NarrowScaffold extends StatelessWidget {
+  const _NarrowScaffold({
+    required this.pageIndex,
+    required this.pageDefinitions,
+    required this.destinations,
+    required this.currentPageKey,
+    required this.appState,
+    required this.onDestinationSelected,
+    required this.onMorePressed,
+  });
+
+  final int pageIndex;
+  final List<AppPageDefinition> pageDefinitions;
+  final List<NavigationRailDestination> destinations;
+  final String currentPageKey;
+  final AppState appState;
+  final ValueChanged<int> onDestinationSelected;
+  final VoidCallback onMorePressed;
+
+  @override
+  Widget build(BuildContext context) {
+    // Primary destinations: Home, Download, Downloads, Manage (indices 0, 2, 3, 1)
+    // Map from primary index -> actual pageDefinitions index
+    const primaryMap = [0, 2, 3, 1]; // home, download, downloads, manage
+    final primaryDestinations = primaryMap
+        .map((idx) => pageDefinitions[idx])
+        .map((p) => NavigationDestination(
+              icon: Icon(p.icon),
+              label: p.label(AppLocalizations.of(context)!),
+            ))
+        .toList();
+
+    return Scaffold(
+      body: _buildPageBody(pageIndex, pageDefinitions, appState, currentPageKey),
+      bottomNavigationBar: SafeArea(
+        child: NavigationBar(
+          selectedIndex: _primaryIndexForCurrentPage(pageIndex),
+          onDestinationSelected: (index) {
+            if (index == 4) {
+              onMorePressed();
+            } else {
+              onDestinationSelected(primaryMap[index]);
+            }
+          },
+          destinations: [
+            ...primaryDestinations,
+            NavigationDestination(
+              icon: const Icon(Icons.more_horiz),
+              label: AppLocalizations.of(context)!.navMore,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Map the actual pageDefinitions index to the primary navigation index (0-3),
+  /// or 4 for "More" (overflow pages).
+  int _primaryIndexForCurrentPage(int actualIndex) {
+    const primaryMap = [0, 2, 3, 1];
+    final primaryIdx = primaryMap.indexOf(actualIndex);
+    return primaryIdx >= 0 ? primaryIdx : 4;
+  }
+}
+
+/// Shows the overflow navigation as a modal bottom sheet.
+void _showMoreSheet(
+  BuildContext context,
+  List<AppPageDefinition> pageDefinitions,
+  int currentPageIndex,
+  ValueChanged<String> onPageSelected,
+) {
+  // Overflow pages: sideload (4), backups (5), donate (6), settings (7), logs (8), about (9)
+  const overflowIndices = [4, 5, 6, 7, 8, 9];
+  final overflowPages = overflowIndices
+      .where((i) => i < pageDefinitions.length)
+      .map((i) => pageDefinitions[i])
+      .toList();
+
+  final l10n = AppLocalizations.of(context)!;
+
+  showModalBottomSheet<void>(
+    context: context,
+    useSafeArea: true,
+    isScrollControlled: true,
+    builder: (context) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 16),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Text(
+              l10n.navMore,
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+          ),
+          const Divider(height: 1),
+          ...overflowPages.map((page) => ListTile(
+                leading: Icon(page.icon),
+                title: Text(page.label(l10n)),
+                selected: page.key == pageDefinitions[currentPageIndex].key,
+                onTap: () {
+                  Navigator.pop(context);
+                  onPageSelected(page.key);
+                },
+              )),
+        ],
+      ),
+    ),
+  );
+}
 }

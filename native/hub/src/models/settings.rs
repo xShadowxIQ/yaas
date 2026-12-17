@@ -156,16 +156,42 @@ impl Default for Settings {
             rclone_remote_name: "FFA-90".to_string(),
             adb_path: "adb".to_string(),
             preferred_connection_type: ConnectionKind::default(),
-            downloads_location: dirs::download_dir()
-                .map(|dir| dir.join("YAAS"))
-                .unwrap_or_else(|| crate::resolve_app_dir(false).join("downloads"))
-                .to_string_lossy()
-                .to_string(),
-            backups_location: dirs::document_dir()
-                .map(|dir| dir.join("YAAS_backups"))
-                .unwrap_or_else(|| crate::resolve_app_dir(false).join("backups"))
-                .to_string_lossy()
-                .to_string(),
+            downloads_location: {
+                #[cfg(target_os = "android")]
+                {
+                    crate::android_app_external_dir()
+                        .map(|dir| dir.join("YAAS").join("downloads"))
+                        .unwrap_or_else(|| crate::resolve_app_dir(false).join("downloads"))
+                        .to_string_lossy()
+                        .to_string()
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    dirs::download_dir()
+                        .map(|dir| dir.join("YAAS"))
+                        .unwrap_or_else(|| crate::resolve_app_dir(false).join("downloads"))
+                        .to_string_lossy()
+                        .to_string()
+                }
+            },
+            backups_location: {
+                #[cfg(target_os = "android")]
+                {
+                    crate::android_app_external_dir()
+                        .map(|dir| dir.join("YAAS").join("backups"))
+                        .unwrap_or_else(|| crate::resolve_app_dir(false).join("backups"))
+                        .to_string_lossy()
+                        .to_string()
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    dirs::document_dir()
+                        .map(|dir| dir.join("YAAS_backups"))
+                        .unwrap_or_else(|| crate::resolve_app_dir(false).join("backups"))
+                        .to_string_lossy()
+                        .to_string()
+                }
+            },
             bandwidth_limit: String::new(),
             cleanup_policy: DownloadCleanupPolicy::default(),
             cleanup_timing: DownloadCleanupTiming::default(),
