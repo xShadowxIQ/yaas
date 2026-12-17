@@ -119,3 +119,50 @@ cargo test -p hub --lib downloader::repo::newrepo::pipeline_test -- --nocapture
 * `android-v0.1.0` — first successful build (no INTERNET, crashed on launch)
 * `android-v0.2.0` — INTERNET + data-dir fix (network-enabled)
 * `android-v0.3.0` — + Wi-Fi multicast lock (mDNS Quest discovery)
+
+## Runtime verification (Android 13 x86_64 guest)
+
+The APK was installed and launched on a Waydroid guest, and the Rust core
+performed the real fetch pipeline **on the device**:
+
+```
+INFO  hub: Starting YAAS core | version=0.1.0 | profile=release
+DEBUG hub::downloader::sources: Downloading downloader config, url: http://192.168.240.1:8099/config
+DEBUG hub::downloader::repo::newrepo: Fetching app list decryption key, url: http://192.168.240.1:8099/list
+DEBUG hub::downloader::repo::newrepo: Reading cached app list, path: .../downloader_cache/mock/newrepo/list.yarc
+INFO  hub::downloader::repo::newrepo: Loaded app list, app_count: 1
+```
+
+The mock source's access log confirmed the wire traffic:
+
+```
+[mock] GET /config
+[mock] HEAD /list          <- x-yaas-key
+[mock] GET /list           <- list.yarc
+```
+
+Also verified on-device: the app-private data dir
+(`/data/user/0/<package>/files/YAAS/` with `downloads/`, `backups/`,
+`media_cache/`, `logs/`), `settings.json` persistence, and mDNS Quest
+discovery (`mDNS: search started: _adb-tls-connect._tcp.local. on 2 interfaces`).
+
+### Reproducing it
+
+1. Generate fixtures with the real `yarc` crate (blob first, then a manifest
+   built from it with `ReleaseManifest::build`, then the app list referencing
+   the manifest's plaintext hash) — the manifest must describe the *actual*
+   blob (`yarc_size` = container length) or the staged downloader will reject
+   the ranges.
+2. Serve them with `scripts/mock_source.py` on the host.
+3. Install the APK in the guest and seed the source:
+   - `<app-dir>/downloader_configs/<id>.json` = the DownloaderConfig JSON
+   - `<app-dir>/settings.json` → `active_downloader_config_id: "<id>"`
+   - **chown both to the app's uid** — files written as root make the core
+     panic with `Permission denied (os error 13)` when it saves settings.
+4. Launch: the core fetches `/config`, `HEAD /list`, `GET /list` and logs
+   `Loaded app list, app_count: N`.
+
+> The guest's renderer is unreliable (its gralloc is a broken software
+> fallback), so the process may die in the raster thread after the core has
+> done its work — read the app's own log
+> (`<app-dir>/logs/yaas_native/*.log`), not logcat, to see what the core did.
