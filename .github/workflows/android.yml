@@ -112,13 +112,13 @@ jobs:
                   block += '    <uses-permission android:name="%s" />\n' % name
           if block:
               text = re.sub(r"(<manifest[^>]*>)", r"\1\n" + block.rstrip("\n"), text, count=1)
-          # Disable Impeller: its Vulkan backend crashes on devices without a
-          # usable Vulkan driver (the raster thread dies with SIGSEGV). Flutter
-          # then falls back to Skia/GLES, which works on those devices.
-          if "EnableImpeller" not in text:
-              text = re.sub(r"(<application\b[^>]*>)",
-                            r'\1\n        <meta-data android:name="io.flutter.embedding.android.EnableImpeller" android:value="false" />',
-                            text, count=1)
+          # NOTE: the Impeller opt-out (EnableImpeller=false) is deliberately
+          # NOT set. It is deprecated in Flutter 3.47 ("Impeller opt-out
+          # deprecated" -> "[Action Required]") and Impeller is the supported
+          # backend on real Android devices. The raster crash seen on a
+          # GPU-less Waydroid guest is an environment limitation (broken
+          # gralloc: "Gralloc4: AIDL IAllocator ... failed to get service"),
+          # not a port bug -- both Impeller/Vulkan and Skia/GLES die there.
           open(path, "w", encoding="utf-8").write(text)
           print(open(path, encoding="utf-8").read())
           PYEOF
