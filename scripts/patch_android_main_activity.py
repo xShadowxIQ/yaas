@@ -332,9 +332,10 @@ def add_runtime_notification_permission(source: str) -> str:
                         result.success(true)
                         return@setMethodCallHandler
                     }
-                    if checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                    if (
+                        checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
                         == android.content.pm.PackageManager.PERMISSION_GRANTED
-                    {
+                    ) {
                         result.success(true)
                     } else {
                         pendingPermissionResult = result
