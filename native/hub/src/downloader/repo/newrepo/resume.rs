@@ -184,10 +184,10 @@ struct PartialTracker {
 }
 
 impl PartialTracker {
-    fn missing_within(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+    async fn missing_within(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
         // The lock is only held for this short read; workers never hold it
         // across a network request.
-        let state = self.state.blocking_lock();
+        let state = self.state.lock().await;
         state.missing_within(start, end)
     }
 
@@ -225,7 +225,11 @@ async fn download_intervals(
     cancellation_token: &CancellationToken,
 ) -> Result<()> {
     loop {
-        let Some((start, end)) = tracker.missing_within(range.start, range.end).first().copied() else {
+        let Some((start, end)) = tracker
+            .missing_within(range.start, range.end)
+            .await
+            .first()
+            .copied() else {
             return Ok(());
         };
 
@@ -509,7 +513,7 @@ pub(crate) async fn download_package_staged_resumable(
     let mut tasks = Vec::with_capacity(ranges.len());
     let client = client.clone();
     for range in ranges {
-        let missing = tracker.missing_within(range.start, range.end);
+        let missing = tracker.missing_within(range.start, range.end).await;
         if missing.is_empty() {
             continue;
         }
