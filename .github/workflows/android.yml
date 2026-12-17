@@ -116,6 +116,46 @@ jobs:
           print(open(path, encoding="utf-8").read())
           PYEOF
 
+      - name: Patch MainActivity with Wi-Fi multicast lock (mDNS device discovery)
+        run: |
+          # Android drops multicast packets unless the app holds a
+          # WifiManager.MulticastLock. The Rust core discovers Meta Quest
+          # devices over mDNS (_adb._tcp), so without this no device is ever
+          # discovered. The lock is reference-counted and released when the
+          # process dies, so acquiring it once in onCreate is enough.
+          KT=$(find android/app/src/main -name MainActivity.kt | head -1)
+          echo "patching $KT"
+          python3 - "$KT" <<'PYEOF'
+          import re, sys
+          path = sys.argv[1]
+          text = open(path, encoding="utf-8").read()
+          package = re.search(r"^package\s+([\w.]+)", text, re.M)
+          if not package:
+              raise SystemExit("could not find package declaration in " + path)
+          pkg = package.group(1)
+          source = """package {pkg}
+
+import android.content.Context
+import android.net.wifi.WifiManager
+import android.os.Bundle
+import io.flutter.embedding.android.FlutterActivity
+
+class MainActivity : FlutterActivity() {{
+    override fun onCreate(savedInstanceState: Bundle?) {{
+        super.onCreate(savedInstanceState)
+        // Keep mDNS device discovery alive: Android drops multicast traffic
+        // unless the app holds a multicast lock.
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val multicastLock = wifi.createMulticastLock("yaas-mdns")
+        multicastLock.setReferenceCounted(true)
+        multicastLock.acquire()
+    }}
+}}
+""".format(pkg=pkg)
+          open(path, "w", encoding="utf-8").write(source)
+          print(source)
+          PYEOF
+
       - name: Test new-repo download pipeline (real Rust core vs mock source server)
         run: |
           cargo test -p hub --lib downloader::repo::newrepo::pipeline_test -- --nocapture
