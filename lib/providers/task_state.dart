@@ -86,7 +86,7 @@ class TaskState extends ChangeNotifier {
   void _updateDownloadNotification(TaskInfo task) {
     if (!_notificationSupported || task.kind != TaskKind.download) return;
 
-    if (task.status == TaskStatus.running || task.status == TaskStatus.pending) {
+    if (task.status == TaskStatus.running || task.status == TaskStatus.waiting) {
       _activeDownloadTaskId = task.taskId;
       _sendStartOrUpdate(task);
     } else if (task.isFinished && _activeDownloadTaskId == task.taskId) {

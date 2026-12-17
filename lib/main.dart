@@ -470,6 +470,12 @@ class _SinglePageState extends State<SinglePage> {
                     pageIndex,
                     (key) => setState(() => _currentPageKey = key),
                   ),
+                  bodyBuilder: () => _buildPageBody(
+                    pageIndex,
+                    pageDefinitions,
+                    appState,
+                    _currentPageKey!,
+                  ),
                 ),
         );
       },
@@ -524,6 +530,7 @@ class _NarrowScaffold extends StatelessWidget {
     required this.appState,
     required this.onDestinationSelected,
     required this.onMorePressed,
+    required this.bodyBuilder,
   });
 
   final int pageIndex;
@@ -533,6 +540,7 @@ class _NarrowScaffold extends StatelessWidget {
   final AppState appState;
   final ValueChanged<int> onDestinationSelected;
   final VoidCallback onMorePressed;
+  final Widget Function() bodyBuilder;
 
   @override
   Widget build(BuildContext context) {
@@ -548,7 +556,7 @@ class _NarrowScaffold extends StatelessWidget {
         .toList();
 
     return Scaffold(
-      body: _buildPageBody(pageIndex, pageDefinitions, appState, currentPageKey),
+      body: bodyBuilder(),
       bottomNavigationBar: SafeArea(
         child: NavigationBar(
           selectedIndex: _primaryIndexForCurrentPage(pageIndex),
@@ -626,5 +634,4 @@ void _showMoreSheet(
       ),
     ),
   );
-}
 }
