@@ -256,7 +256,8 @@ async fn download_intervals(
                         break;
                     }
                 }
-                Err(error) => {
+                Err(DownloadError::Permanent(error)) => return Err(error),
+                Err(DownloadError::Transient(error)) => {
                     if cancellation_token.is_cancelled() {
                         bail!("Operation cancelled");
                     }
@@ -283,6 +284,25 @@ async fn download_intervals(
     }
 }
 
+/// A range transfer that must not be retried: permanent HTTP/Content-Range
+/// errors and local I/O failures. Everything else (truncated body, transport
+/// reset) is transient and retried with backoff.
+#[derive(Debug)]
+enum DownloadError {
+    Transient(anyhow::Error),
+    Permanent(anyhow::Error),
+}
+
+impl DownloadError {
+    fn transient(error: impl Into<anyhow::Error>) -> Self {
+        Self::Transient(error.into())
+    }
+
+    fn permanent(error: impl Into<anyhow::Error>) -> Self {
+        Self::Permanent(error.into())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_interval(
     client: &reqwest::Client,
@@ -293,8 +313,10 @@ async fn download_interval(
     total_bytes: u64,
     progress_tx: &UnboundedSender<AppDownloadProgress>,
     cancellation_token: &CancellationToken,
-) -> Result<u64> {
+) -> Result<u64, DownloadError> {
     let range = format!("bytes={start}-{end}");
+    // request_with_retry only gives up on errors that are not worth retrying,
+    // so anything it returns is permanent.
     let response = request_with_retry(
         client,
         url,
@@ -302,15 +324,15 @@ async fn download_interval(
         progress_tx,
         cancellation_token,
     )
-    .await?
-    .error_for_status()
-    .with_context(|| format!("Package range {start}-{end} request failed"))?;
+    .await
+    .map_err(DownloadError::permanent)?;
 
-    ensure!(
-        response.status() == reqwest::StatusCode::PARTIAL_CONTENT,
-        "Package range {start}-{end} returned HTTP {}, expected 206 Partial Content",
-        response.status()
-    );
+    let status = response.status();
+    if status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(DownloadError::permanent(anyhow!(
+            "Package range {start}-{end} returned HTTP {status}, expected 206 Partial Content"
+        )));
+    }
     validate_content_range(
         response.headers(),
         StagedRange {
@@ -320,28 +342,39 @@ async fn download_interval(
         },
         total_bytes,
     )
-    .with_context(|| format!("Invalid Content-Range for package range {start}-{end}"))?;
+    .map_err(DownloadError::permanent)?;
 
-    file.seek(SeekFrom::Start(start)).await?;
+    file.seek(SeekFrom::Start(start))
+        .await
+        .map_err(|error| DownloadError::permanent(error))?;
     let mut written = 0_u64;
     let mut stream = response.bytes_stream();
     loop {
         let chunk = tokio::select! {
-            _ = cancellation_token.cancelled() => bail!("Operation cancelled"),
-            chunk = stream.next() => chunk.transpose().context("Failed to stream package range")?,
+            _ = cancellation_token.cancelled() => {
+                return Err(DownloadError::transient(anyhow!("Operation cancelled")))
+            }
+            chunk = stream.next() => chunk
+                .transpose()
+                .map_err(|error| DownloadError::transient(error))?,
         };
         let Some(chunk) = chunk else {
             break;
         };
         written += chunk.len() as u64;
-        file.write_all(&chunk).await.context("Failed to write package range")?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|error| DownloadError::permanent(error))?;
     }
-    ensure!(
-        written == end - start + 1,
-        "Package range {start}-{end} length mismatch: expected {}, got {}",
-        end - start + 1,
-        written
-    );
+    // A short body means the connection dropped mid-transfer: retry the range
+    // from the last committed offset instead of failing the download.
+    if written != end - start + 1 {
+        return Err(DownloadError::transient(anyhow!(
+            "Package range {start}-{end} length mismatch: expected {}, got {}",
+            end - start + 1,
+            written
+        )));
+    }
     Ok(written)
 }
 
