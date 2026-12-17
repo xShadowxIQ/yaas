@@ -134,10 +134,28 @@ jobs:
         run: |
           # A Flutter RELEASE build ships without INTERNET unless the main
           # manifest declares it (the template only adds it to debug/profile).
-          BADGING=$(aapt2 dump badging build/app/outputs/flutter-apk/app-release.apk)
+          AAPT2=$(find "$ANDROID_SDK_ROOT/build-tools" -name aapt2 -type f | sort | tail -1)
+          echo "using aapt2: $AAPT2"
+          BADGING=$("$AAPT2" dump badging build/app/outputs/flutter-apk/app-release.apk)
           echo "$BADGING" | grep -E "package:|sdkVersion|uses-permission"
           echo "$BADGING" | grep -q "android.permission.INTERNET" \
             || (echo "::error::APK is missing android.permission.INTERNET"; exit 1)
+          # The Rust core must ship for every ABI we claim to support.
+          python3 - <<'PYEOF'
+          import zipfile, sys
+          z = zipfile.ZipFile("build/app/outputs/flutter-apk/app-release.apk")
+          libs = {n.split("/")[1] for n in z.namelist()
+                  if n.startswith("lib/") and n.endswith(".so")}
+          abis = {a for a in libs if a.startswith(("arm64", "armeabi", "x86"))}
+          print("ABIs with native libs:", sorted(abis))
+          missing = [a for a in ("arm64-v8a", "armeabi-v7a", "x86_64")
+                     if not any(n.startswith("lib/%s/" % a) and "libhub.so" in n
+                                for n in z.namelist())]
+          if missing:
+              print("::error::APK is missing libhub.so for:", missing)
+              sys.exit(1)
+          print("libhub.so present for all target ABIs")
+          PYEOF
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
