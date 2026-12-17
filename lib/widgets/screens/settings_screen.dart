@@ -276,7 +276,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     const channel = MethodChannel('yaas/storage');
     try {
       return await channel.invokeMethod<String>('getAppSpecificExternalDir');
-    } on PlatformException {
+    } on PlatformException catch (_) {
       return null;
     }
   }
