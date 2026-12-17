@@ -185,8 +185,13 @@ impl ReleaseManifest {
 async fn apply_entry_mtime_lenient(path: PathBuf, mtime: u64) -> io::Result<()> {
     #[cfg(target_os = "android")]
     {
-        if let Err(error) = apply_entry_mtime(path, mtime).await {
-            debug!(path = %path.display(), error = %error, "Failed to restore mtime, continuing");
+        match apply_entry_mtime(path.clone(), mtime).await {
+            Ok(()) => {}
+            Err(error) => debug!(
+                path = %path.display(),
+                error = %error,
+                "Failed to restore mtime, continuing"
+            ),
         }
         Ok(())
     }
