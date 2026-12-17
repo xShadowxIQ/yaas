@@ -475,7 +475,9 @@ class _SinglePageState extends State<SinglePage> {
                             .map(
                               (d) => NavigationDestination(
                                 icon: d.icon,
-                                label: d.label,
+                                label: (d.label is Text)
+                                    ? (d.label as Text).data ?? ''
+                                    : '',
                               ),
                             )
                             .toList(),
