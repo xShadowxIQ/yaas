@@ -162,21 +162,64 @@ jobs:
           rinf gen
           # rinf builds the native lib via cargo-ndk internally
 
-      - name: Build release APK
+      - name: Set up stable release signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.YAAS_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.YAAS_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.YAAS_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.YAAS_KEY_PASSWORD }}
         run: |
-          flutter build apk --release
+          # Flutter's template signs release builds with the *debug* keystore,
+          # which a CI runner regenerates on every run. Two published releases
+          # then have different signers and the newer one cannot be installed
+          # over the older one (INSTALL_FAILED_UPDATE_INCOMPATIBLE). Use a
+          # fixed keystore from the repo secrets instead so every release
+          # keeps the same signer and upgrades work.
+          test -n "$KEYSTORE_B64" || { echo "::error::YAAS_KEYSTORE_B64 secret is missing"; exit 1; }
+          echo "$KEYSTORE_B64" | base64 -d > android/app/yaas-release.jks
+          export KEYSTORE_FILE=yaas-release.jks
+          python3 scripts/patch_android_signing.py android
+          ls -la android/key.properties android/app/yaas-release.jks
+
+      - name: Build release APKs (universal + per-ABI)
+        run: |
+          # The universal APK is ~112 MB, which is painful to download on a
+          # phone and easy to corrupt in transit. Build per-ABI APKs too:
+          # the arm64 one is ~45 MB and is what a modern phone wants.
+          flutter build apk --release --build-number=${{ vars.ANDROID_VERSION_CODE || '80' }}
+          flutter build apk --release --split-per-abi --build-number=${{ vars.ANDROID_VERSION_CODE || '80' }}
           ls -la build/app/outputs/flutter-apk/
 
-      - name: Verify APK permissions
+      - name: Verify APK permissions, version and signer
         run: |
           # A Flutter RELEASE build ships without INTERNET unless the main
           # manifest declares it (the template only adds it to debug/profile).
           AAPT2=$(find "$ANDROID_SDK_ROOT/build-tools" -name aapt2 -type f | sort | tail -1)
+          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner -type f | sort | tail -1)
           echo "using aapt2: $AAPT2"
           BADGING=$("$AAPT2" dump badging build/app/outputs/flutter-apk/app-release.apk)
           echo "$BADGING" | grep -E "package:|sdkVersion|uses-permission"
           echo "$BADGING" | grep -q "android.permission.INTERNET" \
             || (echo "::error::APK is missing android.permission.INTERNET"; exit 1)
+          # The release must be signed with the stable release key, and the
+          # versionCode must be high enough to be an upgrade over any older
+          # published build (all earlier releases shipped versionCode=1).
+          CODE=$("$AAPT2" dump badging build/app/outputs/flutter-apk/app-release.apk \
+                 | grep -o "versionCode='[0-9]*'" | head -1 | grep -o "[0-9]*")
+          echo "versionCode: $CODE"
+          if [ -z "$CODE" ] || [ "$CODE" -lt 2 ]; then
+            echo "::error::versionCode must increase across releases (got '$CODE')"
+            exit 1
+          fi
+          DIGEST=$("$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk \
+                   | grep -i 'SHA-256 digest' | head -1 | sed 's/.*: //' | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+          echo "signer SHA-256: $DIGEST"
+          EXPECT=8e57b7f6ae630ae4652dea2234a9948d467281daf1416205b8f1e71e1fdfd88d
+          if [ "$DIGEST" != "$EXPECT" ]; then
+            echo "::error::APK is not signed with the stable release key (expected $EXPECT)"
+            exit 1
+          fi
+          echo "stable release signer confirmed"
           # The Rust core must ship for every ABI we claim to support.
           python3 - <<'PYEOF'
           import zipfile, sys
@@ -198,5 +241,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: yaas-android-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: |
+            build/app/outputs/flutter-apk/app-release.apk
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+            build/app/outputs/flutter-apk/app-x86_64-release.apk
+          if-no-files-found: error
           retention-days: 30
