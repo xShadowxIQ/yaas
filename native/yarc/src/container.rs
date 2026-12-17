@@ -776,11 +776,11 @@ async fn unpack_tar<R: AsyncRead + Unpin + Send + 'static>(
     }
     #[cfg(not(target_os = "android"))]
     {
-        unpack_tar_ignore_permissions(reader, directory).await
+        TarArchive::new(reader).unpack(directory).await
     }
 }
 
-#[allow(dead_code)]
+#[cfg(target_os = "android")]
 async fn unpack_tar_ignore_permissions<R: AsyncRead + Unpin + Send + 'static>(
     reader: R,
     directory: &Path,
