@@ -108,10 +108,18 @@ impl ReleaseManifest {
             actual_entries.retain(|entry| !ignored_paths.contains(&entry_path(entry)));
         }
 
-        let expected = entries_by_path(&self.entries)?;
-        let actual = entries_by_path(&actual_entries)?;
-
-        Ok(actual == expected)
+        #[cfg(target_os = "android")]
+        {
+            // Shared storage cannot always be given the exact mtime, and the
+            // timestamp is not content: compare paths and sizes instead.
+            Ok(comparable_entries(&self.entries) == comparable_entries(&actual_entries))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let expected = entries_by_path(&self.entries)?;
+            let actual = entries_by_path(&actual_entries)?;
+            Ok(actual == expected)
+        }
     }
 
     pub async fn apply_metadata_to_directory(&self, directory: impl AsRef<Path>) -> io::Result<()> {
@@ -122,7 +130,7 @@ impl ReleaseManifest {
         for entry in &self.entries {
             match entry {
                 ManifestEntry::File { path, mtime, .. } => {
-                    apply_entry_mtime(root.join(path), *mtime).await?;
+                    apply_entry_mtime_lenient(root.join(path), *mtime).await?;
                 }
                 ManifestEntry::Directory { path, mtime } => {
                     directories.push((root.join(path), *mtime));
@@ -140,7 +148,7 @@ impl ReleaseManifest {
         });
 
         for (path, mtime) in directories {
-            apply_entry_mtime(path, mtime).await?;
+            apply_entry_mtime_lenient(path, mtime).await?;
         }
 
         Ok(())
@@ -168,6 +176,36 @@ impl ReleaseManifest {
         let _ = entries_by_path(&self.entries)?;
         Ok(())
     }
+}
+
+/// Applies a stored mtime, tolerating platforms/filesystems that refuse to
+/// set it (Android shared storage returns EACCES for apps). Timestamps are
+/// metadata, not content, so a failure must not fail the download.
+async fn apply_entry_mtime_lenient(path: PathBuf, mtime: u64) -> io::Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        if let Err(error) = apply_entry_mtime(path, mtime).await {
+            debug!(path = %path.display(), error = %error, "Failed to restore mtime, continuing");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        apply_entry_mtime(path, mtime).await
+    }
+}
+
+#[cfg(target_os = "android")]
+fn comparable_entries(entries: &[ManifestEntry]) -> Vec<(&str, bool, u64)> {
+    let mut comparable: Vec<(&str, bool, u64)> = entries
+        .iter()
+        .map(|entry| match entry {
+            ManifestEntry::Directory { path, .. } => (path.as_str(), true, 0),
+            ManifestEntry::File { path, size, .. } => (path.as_str(), false, *size),
+        })
+        .collect();
+    comparable.sort_by(|left, right| left.0.cmp(right.0));
+    comparable
 }
 
 async fn collect_manifest_entries(root: &Path) -> io::Result<Vec<ManifestEntry>> {

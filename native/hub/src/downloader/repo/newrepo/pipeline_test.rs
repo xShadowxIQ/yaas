@@ -16,7 +16,8 @@
 //! decrypt the manifest, staged-download the blob, decrypt/decompress it and
 //! extract the tar payload to disk.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use yarc::app_list::{AppList, AppRelease};
 use yarc::container::{CompressionScheme, PayloadKind, YarcWriter};
@@ -25,6 +26,7 @@ use yarc::manifest::ReleaseManifest;
 use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
+use super::resume::{PART_FILE_SUFFIX, STATE_FILE_SUFFIX};
 use super::*;
 
 const TEST_KEY: [u8; 32] = [0x42; 32];
@@ -55,6 +57,66 @@ impl Respond for BlobResponder {
             end.trim().parse().expect("range end")
         };
         let end = end.min(total.saturating_sub(1));
+        ResponseTemplate::new(206)
+            .insert_header("Content-Range", format!("bytes {start}-{end}/{total}"))
+            .set_body_bytes(self.body[start..=end].to_vec())
+    }
+}
+
+/// Blob responder that records the requested ranges and can truncate the first
+/// few of them, simulating a network drop mid-transfer.
+struct FlakyBlobResponder {
+    body: Arc<Vec<u8>>,
+    ranges: Arc<Mutex<Vec<(usize, usize)>>>,
+    truncate_first: usize,
+    served: AtomicUsize,
+}
+
+impl FlakyBlobResponder {
+    fn new(
+        body: Arc<Vec<u8>>,
+        ranges: Arc<Mutex<Vec<(usize, usize)>>>,
+        truncate_first: usize,
+    ) -> Self {
+        Self {
+            body,
+            ranges,
+            truncate_first,
+            served: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Respond for FlakyBlobResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let total = self.body.len();
+        let range = request.headers.get("range").and_then(|value| value.to_str().ok());
+        let Some(spec) = range.and_then(|value| value.strip_prefix("bytes=")) else {
+            return ResponseTemplate::new(200).set_body_bytes(self.body.as_ref().clone());
+        };
+        let (start, end) = spec.split_once('-').expect("range spec");
+        let start: usize = start.trim().parse().expect("range start");
+        let end: usize = if end.trim().is_empty() {
+            total.saturating_sub(1)
+        } else {
+            end.trim().parse().expect("range end")
+        };
+        let end = end.min(total.saturating_sub(1));
+        self.ranges
+            .lock()
+            .expect("ranges")
+            .push((start, end));
+
+        let serve = self.served.fetch_add(1, Ordering::SeqCst);
+        if serve < self.truncate_first {
+            // Deliberately short body with the correct Content-Range: the
+            // client must notice the truncated transfer and retry the interval.
+            let truncate_to = start + (end - start) / 2;
+            return ResponseTemplate::new(206)
+                .insert_header("Content-Range", format!("bytes {start}-{end}/{total}"))
+                .set_body_bytes(self.body[start..=truncate_to.min(end)].to_vec());
+        }
+
         ResponseTemplate::new(206)
             .insert_header("Content-Range", format!("bytes {start}-{end}/{total}"))
             .set_body_bytes(self.body[start..=end].to_vec())
@@ -162,6 +224,43 @@ async fn mount_source(server: &MockServer, fixtures: &SourceFixtures) {
     Mock::given(method("GET"))
         .and(path_regex(".*/blob/.*"))
         .respond_with(BlobResponder { body: Arc::new(fixtures.blob_yarc.clone()) })
+        .mount(server)
+        .await;
+}
+
+async fn mount_flaky_source(
+    server: &MockServer,
+    fixtures: &SourceFixtures,
+    ranges: Arc<Mutex<Vec<(usize, usize)>>>,
+    truncate_first: usize,
+) {
+    Mock::given(method("HEAD"))
+        .and(path_regex(".*/list$"))
+        .respond_with(
+            ResponseTemplate::new(200).insert_header("x-yaas-key", const_hex::encode(TEST_KEY)),
+        )
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex(".*/list$"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(fixtures.list_yarc.clone()))
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex(&format!(".*/manifest/{MANIFEST_HASH}$")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(fixtures.manifest_yarc.clone()))
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex(".*/blob/.*"))
+        .respond_with(FlakyBlobResponder::new(
+            Arc::new(fixtures.blob_yarc.clone()),
+            ranges,
+            truncate_first,
+        ))
         .mount(server)
         .await;
 }
@@ -277,6 +376,114 @@ async fn staged_download_requires_exact_content_range() {
         )
         .await;
     assert!(result.is_err(), "mismatched Content-Range must be rejected");
+}
+
+/// Runs the full staged download for the fixture release into `destination`
+/// and asserts the extracted payload is byte-exact.
+async fn download_release(
+    repo: &NewRepo,
+    client: &reqwest::Client,
+    cache: &tempfile::TempDir,
+    destination: &tempfile::TempDir,
+) {
+    repo.load_app_list(cache.path(), client, CancellationToken::new())
+        .await
+        .expect("load app list");
+    let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
+    let result = repo
+        .download_app(
+            RELEASE_NAME,
+            destination.path(),
+            client,
+            DownloadMode::Staged,
+            progress_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("download app");
+    assert!(!result.skipped, "fresh destination must not be skipped");
+
+    let hello = destination.path().join("hello.txt");
+    assert!(hello.is_file(), "hello.txt must be extracted");
+    assert_eq!(
+        tokio::fs::read(&hello).await.expect("read hello.txt"),
+        b"hello from yaas"
+    );
+    let nested = destination.path().join("nested/data.bin");
+    assert!(nested.is_file(), "nested/data.bin must be extracted");
+    assert_eq!(tokio::fs::read(&nested).await.expect("read data.bin").len(), 4096);
+}
+
+#[tokio::test]
+async fn staged_transfer_is_retried_when_the_server_truncates_a_range() {
+    // The first range request comes back truncated (simulating a dropped
+    // connection). The downloader must retry it and still produce a correct
+    // extraction, rather than failing or returning corrupt files.
+    let fixtures = build_fixtures().await;
+    let server = MockServer::start().await;
+    let ranges = Arc::new(Mutex::new(Vec::new()));
+    mount_flaky_source(&server, &fixtures, ranges.clone(), 1).await;
+
+    let client = reqwest::Client::new();
+    let repo = NewRepo::new(server.uri());
+    let cache = tempfile::tempdir().expect("cache dir");
+    let destination = tempfile::tempdir().expect("destination dir");
+
+    download_release(&repo, &client, &cache, &destination).await;
+
+    let ranges = ranges.lock().expect("ranges");
+    assert!(
+        ranges.len() > 1,
+        "the truncated range must be retried, got {ranges:?}"
+    );
+    assert_eq!(ranges[0], ranges[1], "retry must re-request the same interval");
+}
+
+#[tokio::test]
+async fn staged_download_resumes_partial_container_from_disk() {
+    // Simulate a previous attempt that was killed after downloading half of
+    // the container: the partial file plus its progress marker must be picked
+    // up and only the missing ranges requested.
+    let fixtures = build_fixtures().await;
+    let server = MockServer::start().await;
+    let ranges = Arc::new(Mutex::new(Vec::new()));
+    mount_flaky_source(&server, &fixtures, ranges.clone(), 0).await;
+
+    let client = reqwest::Client::new();
+    let repo = NewRepo::new(server.uri());
+    let cache = tempfile::tempdir().expect("cache dir");
+    let destination = tempfile::tempdir().expect("destination dir");
+
+    repo.load_app_list(cache.path(), &client, CancellationToken::new())
+        .await
+        .expect("load app list");
+
+    let blob_len = fixtures.blob_yarc.len();
+    let half = blob_len / 2;
+    let partial_dir = destination.path().parent().unwrap().join(".yaas_partial");
+    std::fs::create_dir_all(&partial_dir).expect("create partial dir");
+    std::fs::write(
+        partial_dir.join(format!("{}.{PART_FILE_SUFFIX}", fixtures.blob_id)),
+        &fixtures.blob_yarc[..half],
+    )
+    .expect("write partial container");
+    std::fs::write(
+        partial_dir.join(format!("{}.{STATE_FILE_SUFFIX}", fixtures.blob_id)),
+        format!("0,{}\n", half - 1),
+    )
+    .expect("write progress marker");
+
+    download_release(&repo, &client, &cache, &destination).await;
+
+    let ranges = ranges.lock().expect("ranges");
+    assert!(
+        ranges.iter().all(|(start, _)| *start >= half),
+        "must not re-request already-downloaded bytes, got {ranges:?}"
+    );
+    assert!(
+        ranges.iter().any(|(start, _)| *start >= half),
+        "expected a request starting at the resume offset, got {ranges:?}"
+    );
 }
 
 #[tokio::test]

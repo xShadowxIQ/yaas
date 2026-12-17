@@ -759,6 +759,53 @@ struct YarcFrameHeader {
     is_last: bool,
 }
 
+/// Unpacks a tar archive into `directory`.
+///
+/// On Android the destination is usually shared storage (`/storage/emulated/0`),
+/// where the FUSE layer refuses `chmod` for apps even on files they own, which
+/// would abort the whole extraction. There the archive's mode bits are
+/// meaningless anyway, so permissions are skipped and only content and
+/// timestamps are restored. Everywhere else the archive permissions apply.
+async fn unpack_tar<R: AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    directory: &Path,
+) -> io::Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        unpack_tar_ignore_permissions(reader, directory).await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        TarArchive::new(reader).unpack(directory).await
+    }
+}
+
+#[cfg(target_os = "android")]
+async fn unpack_tar_ignore_permissions<R: AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    directory: &Path,
+) -> io::Result<()> {
+    let mut archive = TarArchive::new(reader);
+    let mut entries = std::pin::pin!(archive.entries().await?);
+    let mut directories = Vec::new();
+    while let Some(entry) = entries.next().await {
+        let mut entry = entry?;
+        if entry.header().entry_type() == async_tar::EntryType::Directory {
+            directories.push(entry);
+        } else {
+            // Restoring mode bits on shared storage fails with EACCES and
+            // would fail the download, so skip them here.
+            entry.set_preserve_permissions(false);
+            entry.unpack_in(directory).await?;
+        }
+    }
+    for mut directory_entry in directories {
+        directory_entry.set_preserve_permissions(false);
+        directory_entry.unpack_in(directory).await?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 /// Streaming YARC decoder.
 ///
@@ -807,7 +854,7 @@ impl YarcReader {
                     }
                 });
 
-                let unpack_result = TarArchive::new(tar_reader).unpack(&target_directory).await;
+                let unpack_result = unpack_tar(tar_reader, &target_directory).await;
                 let decrypt_result = join_io_task(decrypt_task).await;
 
                 match (unpack_result, decrypt_result) {
@@ -842,7 +889,7 @@ impl YarcReader {
                     Ok(tar_writer)
                 });
 
-                let unpack_result = TarArchive::new(tar_reader).unpack(&target_directory).await;
+                let unpack_result = unpack_tar(tar_reader, &target_directory).await;
                 let decrypt_result = join_io_task(decrypt_task).await;
                 let decompress_result = join_io_task(decompress_task).await;
 

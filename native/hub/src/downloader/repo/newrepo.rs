@@ -1,12 +1,8 @@
 use std::{
     collections::HashMap,
     error::Error,
-    io::SeekFrom,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -16,7 +12,7 @@ use futures::StreamExt as _;
 use tempfile::TempDir;
 use tokio::{
     fs,
-    io::{AsyncSeekExt, AsyncWriteExt, DuplexStream},
+    io::{AsyncWriteExt, DuplexStream},
     sync::{Mutex, mpsc::UnboundedSender},
     time as tokio_time,
 };
@@ -34,6 +30,10 @@ use crate::{
     models::{CloudApp, DownloadMode},
 };
 
+mod resume;
+
+use resume::is_retryable_status;
+
 const YAAS_KEY_HEADER: &str = "x-yaas-key";
 const STREAM_PROGRESS_INTERVAL_MILLIS: u128 = 500;
 const SPEED_SAMPLE_WINDOW: Duration = Duration::from_secs(4);
@@ -41,6 +41,10 @@ const SLOW_NETWORK_WARNING_THRESHOLD: Duration = Duration::from_secs(8);
 const LOCAL_DOWNLOAD_METADATA_PATHS: [&str; 2] = ["metadata.json", "release.json"];
 const STAGED_DOWNLOAD_WORKERS: usize = 4;
 const STAGED_MIN_PART_SIZE: u64 = 32 * 1024 * 1024;
+const PARTIAL_DIR_NAME: &str = ".yaas_partial";
+const RETRY_INITIAL_DELAY: Duration = Duration::from_secs(2);
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+const STREAMED_MAX_ATTEMPTS: u32 = 8;
 
 #[derive(Debug, Default)]
 struct NewRepoRuntime {
@@ -289,23 +293,26 @@ impl NewRepo {
         let temp_dir = create_temp_dir(destination_parent, app_full_name)?;
         let temp_dir_path = temp_dir.path();
         debug!(path = %temp_dir_path.display(), "Created temporary extraction directory");
-        let download_result = async {
+        let partial_dir = destination_parent.join(PARTIAL_DIR_NAME);
+        let partial = resume::PartialDownload::new(&partial_dir, &manifest.yarc_id);
+        let blob_url = self.blob_url(&manifest.yarc_id);
+
+        let download_result: Result<()> = async {
             send_status(&progress_tx, "Starting package download...");
-            let blob_url = self.blob_url(&manifest.yarc_id);
+
             match download_mode {
                 DownloadMode::Staged => {
-                    let package_path = temp_dir_path.join("package.yarc");
                     debug!(
                         blob_id = %manifest.yarc_id,
                         total_bytes = manifest.yarc_size,
-                        path = %package_path.display(),
+                        partial = %partial.part_path().display(),
                         "Starting staged package download"
                     );
                     send_status(&progress_tx, "Downloading package...");
-                    download_package_staged(
+                    resume::download_package_staged_resumable(
                         http_client,
                         &blob_url,
-                        &package_path,
+                        &partial,
                         manifest.yarc_size,
                         progress_tx.clone(),
                         cancellation_token.clone(),
@@ -315,20 +322,20 @@ impl NewRepo {
 
                     ensure_not_cancelled(&cancellation_token)?;
                     send_status(&progress_tx, "Extracting package...");
-                    debug!(path = %package_path.display(), "Starting staged package extraction");
-                    let package_file = fs::File::open(&package_path)
+                    debug!(
+                        path = %partial.part_path().display(),
+                        "Starting staged package extraction"
+                    );
+                    let package_file = fs::File::open(partial.part_path())
                         .await
-                        .with_context(|| format!("Failed to open {}", package_path.display()))?;
+                        .with_context(|| format!("Failed to open {}", partial.part_path().display()))?;
                     YarcReader::new(yarc_key)
                         .extract_to_directory(package_file, &temp_dir_path)
                         .await
                         .context("Failed to extract YARC package")?;
-                    fs::remove_file(&package_path)
-                        .await
-                        .with_context(|| format!("Failed to remove {}", package_path.display()))?;
                 }
                 DownloadMode::Streamed => {
-                    download_package_streamed(
+                    download_package_streamed_with_retry(
                         http_client,
                         &blob_url,
                         temp_dir_path,
@@ -368,6 +375,15 @@ impl NewRepo {
         }
         .await;
 
+        if download_result.is_ok() {
+            if let Err(error) = partial.cleanup().await {
+                warn!(
+                    path = %partial.dir().display(),
+                    error = %error,
+                    "Failed to clean up partial download"
+                );
+            }
+        }
         if temp_dir_path.exists() {
             debug!(path = %temp_dir_path.display(), "Cleaning up temporary directory");
             if let Err(error) = cleanup_temp_dir(temp_dir_path).await {
@@ -541,108 +557,11 @@ async fn download_package_streamed(
     }
 }
 
-async fn download_package_staged(
-    client: &reqwest::Client,
-    url: &str,
-    destination: &Path,
-    total_bytes: u64,
-    progress_tx: UnboundedSender<AppDownloadProgress>,
-    cancellation_token: CancellationToken,
-) -> Result<()> {
-    ensure!(total_bytes > 0, "Package size must be greater than zero");
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
-    }
-
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(destination)
-        .await
-        .with_context(|| format!("Failed to create {}", destination.display()))?;
-    file.set_len(total_bytes)
-        .await
-        .with_context(|| format!("Failed to preallocate {}", destination.display()))?;
-    drop(file);
-
-    let ranges = staged_download_ranges(total_bytes);
-    debug!(
-        url,
-        destination = %destination.display(),
-        total_bytes,
-        range_count = ranges.len(),
-        "Downloading package with ranged staged transfer"
-    );
-
-    let downloaded_bytes = Arc::new(AtomicU64::new(0));
-    let transfer_token = cancellation_token.child_token();
-    let progress_token = CancellationToken::new();
-    let progress_task = tokio::spawn(staged_progress_loop(
-        downloaded_bytes.clone(),
-        total_bytes,
-        progress_tx,
-        progress_token.clone(),
-    ));
-
-    let mut tasks = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        tasks.push(tokio::spawn(download_staged_range(
-            client.clone(),
-            url.to_string(),
-            destination.to_path_buf(),
-            range,
-            total_bytes,
-            downloaded_bytes.clone(),
-            transfer_token.clone(),
-        )));
-    }
-
-    let mut result = Ok(());
-    for task in tasks {
-        match join_transfer_task(task).await {
-            Ok(()) => {}
-            Err(error) if result.is_ok() => {
-                result = Err(error);
-                transfer_token.cancel();
-                progress_token.cancel();
-            }
-            Err(_) => {}
-        }
-    }
-
-    progress_token.cancel();
-    let _ = join_transfer_task(progress_task).await;
-    result?;
-
-    let actual_len = fs::metadata(destination)
-        .await
-        .with_context(|| format!("Failed to read {}", destination.display()))?
-        .len();
-    ensure!(
-        actual_len == total_bytes,
-        "Downloaded package size mismatch: expected {total_bytes}, got {actual_len}"
-    );
-    Ok(())
-}
-
 #[derive(Clone, Copy, Debug)]
 struct StagedRange {
     index: usize,
     start: u64,
     end: u64,
-}
-
-impl StagedRange {
-    fn len(self) -> u64 {
-        self.end - self.start + 1
-    }
-
-    fn header_value(self) -> String {
-        format!("bytes={}-{}", self.start, self.end)
-    }
 }
 
 fn staged_download_ranges(total_bytes: u64) -> Vec<StagedRange> {
@@ -659,129 +578,76 @@ fn staged_download_ranges(total_bytes: u64) -> Vec<StagedRange> {
         .collect()
 }
 
-async fn download_staged_range(
-    client: reqwest::Client,
-    url: String,
-    destination: PathBuf,
-    range: StagedRange,
-    total_bytes: u64,
-    downloaded_bytes: Arc<AtomicU64>,
-    cancellation_token: CancellationToken,
-) -> Result<()> {
-    ensure_not_cancelled(&cancellation_token)?;
-    let response = send_with_cancellation(
-        client.get(&url).header(reqwest::header::RANGE, range.header_value()),
-        &url,
-        &cancellation_token,
-    )
-    .await
-    .with_context(|| format!("Failed to download package range {}", range.index))?;
-
-    ensure!(
-        response.status() == reqwest::StatusCode::PARTIAL_CONTENT,
-        "Package range {} returned HTTP {}, expected 206 Partial Content",
-        range.index,
-        response.status()
-    );
-    validate_content_range(response.headers(), range, total_bytes)
-        .with_context(|| format!("Invalid Content-Range for package range {}", range.index))?;
-
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .open(&destination)
-        .await
-        .with_context(|| format!("Failed to open {}", destination.display()))?;
-    file.seek(SeekFrom::Start(range.start))
-        .await
-        .with_context(|| format!("Failed to seek {}", destination.display()))?;
-
-    let mut written = 0_u64;
-    let mut stream = response.bytes_stream();
-    loop {
-        let maybe_chunk = tokio::select! {
-            _ = cancellation_token.cancelled() => {
-                info!(range_index = range.index, "Cancelled while downloading staged package range");
-                bail!("Operation cancelled")
-            },
-            chunk = stream.next() => {
-                chunk.transpose().context("Failed to stream staged package range")?
-            }
-        };
-        let Some(chunk) = maybe_chunk else {
-            break;
-        };
-        ensure!(
-            written + chunk.len() as u64 <= range.len(),
-            "Package range {} exceeded requested length",
-            range.index
-        );
-        tokio::select! {
-            _ = cancellation_token.cancelled() => {
-                info!(range_index = range.index, "Cancelled while writing staged package range");
-                bail!("Operation cancelled")
-            },
-            result = file.write_all(&chunk) => {
-                result.with_context(|| format!("Failed to write package range {}", range.index))?;
-            }
-        }
-        written += chunk.len() as u64;
-        downloaded_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-    }
-
-    file.shutdown()
-        .await
-        .with_context(|| format!("Failed to flush package range {}", range.index))?;
-    ensure!(
-        written == range.len(),
-        "Package range {} length mismatch: expected {}, got {}",
-        range.index,
-        range.len(),
-        written
-    );
-    debug!(
-        range_index = range.index,
-        start = range.start,
-        end = range.end,
-        bytes = written,
-        "Finished staged package range"
-    );
-    Ok(())
-}
-
-async fn staged_progress_loop(
-    downloaded_bytes: Arc<AtomicU64>,
-    total_bytes: u64,
+async fn download_package_streamed_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    destination: &Path,
+    yarc_key: [u8; 32],
+    expected_bytes: u64,
     progress_tx: UnboundedSender<AppDownloadProgress>,
     cancellation_token: CancellationToken,
 ) -> Result<()> {
-    let started_at = Instant::now();
-    let mut speed_tracker = TransferSpeedTracker::new(SPEED_SAMPLE_WINDOW);
+    let mut delay = RETRY_INITIAL_DELAY;
+    let mut attempt = 0_u32;
     loop {
-        tokio::select! {
-            _ = cancellation_token.cancelled() => break,
-            _ = tokio_time::sleep(Duration::from_millis(STREAM_PROGRESS_INTERVAL_MILLIS as u64)) => {
-                let bytes = downloaded_bytes.load(Ordering::Relaxed);
-                let speed = speed_tracker.record(bytes, started_at.elapsed().as_millis());
-                let _ = progress_tx.send(AppDownloadProgress::Transfer(TransferStats {
-                    bytes,
-                    total_bytes: Some(total_bytes),
-                    speed,
-                }));
-                if bytes >= total_bytes {
-                    break;
+        ensure_not_cancelled(&cancellation_token)?;
+        // Streamed extraction writes into `destination`; a previous attempt
+        // may have left partial output, so start every attempt clean.
+        if destination.exists() {
+            fs::remove_dir_all(destination)
+                .await
+                .with_context(|| format!("Failed to reset {}", destination.display()))?;
+        }
+        fs::create_dir_all(destination)
+            .await
+            .with_context(|| format!("Failed to create {}", destination.display()))?;
+
+        attempt += 1;
+        match download_package_streamed(
+            client,
+            url,
+            destination,
+            yarc_key,
+            expected_bytes,
+            progress_tx.clone(),
+            cancellation_token.clone(),
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if attempt >= STREAMED_MAX_ATTEMPTS || looks_permanent(&error) {
+                    return Err(error);
                 }
+                warn!(
+                    attempt,
+                    error = %error,
+                    "Streamed download interrupted, retrying"
+                );
+                send_status(&progress_tx, "Waiting for network (resuming download)");
+                tokio::select! {
+                    _ = cancellation_token.cancelled() => bail!("Operation cancelled"),
+                    _ = tokio_time::sleep(delay) => {}
+                }
+                delay = (delay * 2).min(RETRY_MAX_DELAY);
             }
         }
     }
+}
 
-    let bytes = downloaded_bytes.load(Ordering::Relaxed);
-    let speed = speed_tracker.record(bytes, started_at.elapsed().as_millis());
-    let _ = progress_tx.send(AppDownloadProgress::Transfer(TransferStats {
-        bytes,
-        total_bytes: Some(total_bytes),
-        speed,
-    }));
-    Ok(())
+/// True when the error is worth retrying: network faults and transient HTTP
+/// statuses, but not permanent ones such as 404 or a bad manifest.
+fn looks_permanent(error: &anyhow::Error) -> bool {
+    let mut current: Option<&dyn std::error::Error> = Some(error.as_ref());
+    while let Some(item) = current {
+        if let Some(reqwest_error) = item.downcast_ref::<reqwest::Error>() {
+            if let Some(status) = reqwest_error.status() {
+                return !is_retryable_status(status);
+            }
+        }
+        current = item.source();
+    }
+    false
 }
 
 fn validate_content_range(
@@ -879,7 +745,7 @@ async fn stream_package_to_pipe(
     Ok(())
 }
 
-async fn send_with_cancellation(
+pub(crate) async fn send_with_cancellation(
     request: reqwest::RequestBuilder,
     url: &str,
     cancellation_token: &CancellationToken,
