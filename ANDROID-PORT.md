@@ -166,3 +166,31 @@ discovery (`mDNS: search started: _adb-tls-connect._tcp.local. on 2 interfaces`)
 > fallback), so the process may die in the raster thread after the core has
 > done its work — read the app's own log
 > (`<app-dir>/logs/yaas_native/*.log`), not logcat, to see what the core did.
+
+
+## Resumable downloads (download-manager behaviour)
+
+Staged downloads write the container to `<downloads>/.yaas_partial/<blob_id>.part`
+together with a `<blob_id>.state` marker listing the completed byte ranges.
+Every range request retries with exponential backoff (2s → 30s) while the task
+is active, so a dropped connection shows
+`Waiting for network (resuming download)` in the notification and continues
+from the last committed byte. The partial file survives process death, so a
+new attempt resumes instead of restarting; a marker that outlives a truncated
+container is discarded rather than resumed into a hole. Streamed mode has no
+random access, so it retries the whole transfer (up to 8 attempts) instead.
+
+Permanent errors (non-206, wrong Content-Range, local I/O) fail fast; truncated
+bodies and transport errors are retried. `native/hub/.../newrepo/pipeline_test.rs`
+covers both: a truncating server is retried and still extracts correctly, and
+a pre-seeded partial container resumes by requesting only the missing ranges.
+
+### Testing an outage on the guest
+
+1. Start a download of a large release (or the fixture blob).
+2. `sudo systemctl stop mock-yaas` while it is downloading.
+3. Confirm the notification/app shows `Waiting for network (resuming download)`.
+4. `sudo systemctl start mock-yaas` and confirm the download completes without
+   restarting from zero (progress continues from the resumed offset).
+5. After success `.yaas_partial/` is gone and the extracted tree matches the
+   manifest (`hello.txt`, `nested/data.bin`, ...).
