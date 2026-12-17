@@ -3791,6 +3791,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
+ "tracing",
  "zerocopy",
  "zerocopy-derive",
 ]

@@ -776,17 +776,20 @@ async fn unpack_tar<R: AsyncRead + Unpin + Send + 'static>(
     }
     #[cfg(not(target_os = "android"))]
     {
-        TarArchive::new(reader).unpack(directory).await
+        unpack_tar_ignore_permissions(reader, directory).await
     }
 }
 
-#[cfg(target_os = "android")]
+#[allow(dead_code)]
 async fn unpack_tar_ignore_permissions<R: AsyncRead + Unpin + Send + 'static>(
     reader: R,
     directory: &Path,
 ) -> io::Result<()> {
-    let mut archive = TarArchive::new(reader);
-    let mut entries = std::pin::pin!(archive.entries().await?);
+    let archive = TarArchive::new(reader);
+    // async-tar 0.6.1's `entries()` is synchronous (it returns
+    // `io::Result<Entries<R>>`); only iterating is a stream.
+    let entries = archive.entries()?;
+    let mut entries = std::pin::pin!(entries);
     let mut directories = Vec::new();
     while let Some(entry) = entries.next().await {
         let mut entry = entry?;

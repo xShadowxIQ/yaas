@@ -11,6 +11,7 @@ use crate::container::{
     FinishedYarc, PayloadKind, YarcHeader, YarcReader, YarcWriteSummary, YarcWriter,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
+use tracing::debug;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ReleaseManifest {
