@@ -308,6 +308,77 @@ class MainActivity : FlutterActivity() {{
 }}
 '''
 
+def add_runtime_notification_permission(source: str) -> str:
+    """Ask for POST_NOTIFICATIONS at runtime on Android 13+; the manifest only
+    declares it, and without the grant the download notification is hidden."""
+    marker = "    private var pendingPickDirectoryResult: MethodChannel.Result? = null\n"
+    assert marker in source, "pendingPickDirectoryResult field not found"
+    source = source.replace(
+        marker,
+        marker
+        + "    private var pendingPermissionResult: MethodChannel.Result? = null\n",
+        1,
+    )
+
+    supported = '''                "isNotificationSupported" -> {
+                    result.success(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                }'''
+    assert supported in source, "isNotificationSupported case not found"
+    addition = '''                "isNotificationSupported" -> {
+                    result.success(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                }
+                "ensureNotificationPermission" -> {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                        result.success(true)
+                        return@setMethodCallHandler
+                    }
+                    if checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    {
+                        result.success(true)
+                    } else {
+                        pendingPermissionResult = result
+                        requestPermissions(
+                            arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                            4243,
+                        )
+                    }
+                }'''
+    source = source.replace(supported, addition, 1)
+
+    on_destroy = """    override fun onDestroy() {
+        multicastLock?.release()
+        super.onDestroy()
+    }
+}"""
+    assert on_destroy in source, "onDestroy block not found"
+    replacement = """    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (requestCode == 4243) {
+            pendingPermissionResult?.let { result ->
+                pendingPermissionResult = null
+                if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    result.success(true)
+                } else {
+                    result.success(false)
+                }
+            }
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    override fun onDestroy() {
+        multicastLock?.release()
+        super.onDestroy()
+    }
+}"""
+    source = source.replace(on_destroy, replacement, 1)
+    return source
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: patch_android_main_activity.py <MainActivity.kt>", file=sys.stderr)
@@ -326,6 +397,7 @@ def main() -> int:
         return 1
 
     source = KOTLIN_TEMPLATE.format(pkg=match.group(1))
+    source = add_runtime_notification_permission(source)
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(source)
     print(source)
