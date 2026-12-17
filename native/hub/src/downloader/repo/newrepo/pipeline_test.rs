@@ -278,3 +278,75 @@ async fn staged_download_requires_exact_content_range() {
         .await;
     assert!(result.is_err(), "mismatched Content-Range must be rejected");
 }
+
+#[tokio::test]
+async fn downloads_and_extracts_release_in_streamed_mode() {
+    // The streamed mode decrypts/decompresses while the body is still being
+    // received (no ranged requests). It must produce the same result on disk.
+    let fixtures = build_fixtures().await;
+    let server = MockServer::start().await;
+    mount_source(&server, &fixtures).await;
+
+    let client = reqwest::Client::new();
+    let repo = NewRepo::new(server.uri());
+    let cache = tempfile::tempdir().expect("cache dir");
+    let cancellation = CancellationToken::new();
+    repo.load_app_list(cache.path(), &client, cancellation.clone())
+        .await
+        .expect("load app list");
+
+    let destination = tempfile::tempdir().expect("destination dir");
+    let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
+    let result = repo
+        .download_app(
+            RELEASE_NAME,
+            destination.path(),
+            &client,
+            DownloadMode::Streamed,
+            progress_tx,
+            cancellation,
+        )
+        .await
+        .expect("download app in streamed mode");
+    assert!(!result.skipped, "fresh destination must not be skipped");
+
+    let hello = destination.path().join("hello.txt");
+    assert!(hello.is_file(), "hello.txt must be extracted in streamed mode");
+    assert_eq!(
+        tokio::fs::read(&hello).await.expect("read hello.txt"),
+        b"hello from yaas"
+    );
+    assert!(destination.path().join("nested/data.bin").is_file());
+}
+
+#[tokio::test]
+async fn list_cache_is_reused_on_second_load() {
+    // The second load must reuse the cached list.yarc (conditional GET /
+    // local cache) and still produce the same app list.
+    let fixtures = build_fixtures().await;
+    let server = MockServer::start().await;
+    mount_source(&server, &fixtures).await;
+
+    let client = reqwest::Client::new();
+    let repo = NewRepo::new(server.uri());
+    let cache = tempfile::tempdir().expect("cache dir");
+    let cancellation = CancellationToken::new();
+
+    let first = repo
+        .load_app_list(cache.path(), &client, cancellation.clone())
+        .await
+        .expect("first load");
+    assert_eq!(first.apps.len(), 1);
+
+    let cached = tokio::fs::read(cache.path().join("newrepo/list.yarc"))
+        .await
+        .expect("cached list.yarc");
+    assert_eq!(cached, fixtures.list_yarc, "cached list.yarc must be byte-identical");
+
+    let second = repo
+        .load_app_list(cache.path(), &client, cancellation.clone())
+        .await
+        .expect("second load");
+    assert_eq!(second.apps.len(), 1);
+    assert_eq!(second.apps[0].full_name, RELEASE_NAME);
+}
