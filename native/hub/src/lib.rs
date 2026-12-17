@@ -378,8 +378,16 @@ fn resolve_app_dir(portable_mode: bool) -> PathBuf {
         }
     }
 
-    // `dirs` cannot resolve a home directory on Android, so allow an explicit
-    // override and fall back to the process working directory.
+    // Android: the app has no home directory and `dirs` returns None, so the
+    // only writable app-private location is the per-app data dir. On Android
+    // the process name IS the package name, so it can be read from
+    // /proc/self/cmdline.
+    #[cfg(target_os = "android")]
+    if let Some(dir) = android_app_data_dir() {
+        return dir.join("YAAS");
+    }
+
+    // Allow an explicit override, then fall back to the platform data dir.
     let data_dir = std::env::var("YAAS_DATA_DIR")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -391,6 +399,30 @@ fn resolve_app_dir(portable_mode: bool) -> PathBuf {
     } else {
         data_dir.join("YAAS")
     }
+}
+
+/// Resolves the app-private data directory on Android.
+///
+/// The process name on Android equals the application package name, so
+/// `/proc/self/cmdline` yields it and the per-app data dir can be derived
+/// (`/data/user/0/<package>/files`). Falls back to `/data/data/<package>/files`
+/// (the legacy symlink) when the primary path is missing.
+#[cfg(target_os = "android")]
+fn android_app_data_dir() -> Option<PathBuf> {
+    let raw = std::fs::read_to_string("/proc/self/cmdline").ok()?;
+    let package = raw.trim_end_matches('\0').trim();
+    if package.is_empty() || !package.contains('.') {
+        return None;
+    }
+    for base in ["/data/user/0", "/data/data"] {
+        let candidate = PathBuf::from(base).join(package).join("files");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    // The dir may not exist yet; still return the canonical location so the
+    // caller can create it.
+    Some(PathBuf::from("/data/user/0").join(package).join("files"))
 }
 
 #[cfg(test)]
