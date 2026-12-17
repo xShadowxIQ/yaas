@@ -37,6 +37,7 @@ import androidx.core.app.NotificationCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import {pkg}.R
 
 // ============================================================
 // DownloadForegroundService: keeps the process alive while
@@ -87,7 +88,7 @@ class DownloadForegroundService : Service() {{
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(text)
-            .setSmallIcon(io.flutter.embedding.android.R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -181,78 +182,79 @@ class MainActivity : FlutterActivity() {{
 
         // yaas/downloads channel - foreground service for downloads
         downloadsChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DOWNLOADS_CHANNEL)
-            .setMethodCallHandler {{ call, result ->
-                when (call.method) {{
-                    "startDownloadNotification" -> {{
-                        val progress = call.argument<Int>("progress") ?: -1
-                        val title = call.argument<String>("title") ?: "Downloading..."
-                        val text = call.argument<String>("text") ?: ""
-                        val intent = Intent(this@MainActivity, DownloadForegroundService::class.java).apply {{
-                            action = "START"
-                            putExtra("progress", progress)
-                            putExtra("title", title)
-                            putExtra("text", text)
-                        }}
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
-                            startForegroundService(intent)
-                        }} else {{
-                            startService(intent)
-                        }}
-                        result.success(true)
+        downloadsChannel?.setMethodCallHandler {{ call, result ->
+            when (call.method) {{
+                "startDownloadNotification" -> {{
+                    val progress = call.argument<Int>("progress") ?: -1
+                    val title = call.argument<String>("title") ?: "Downloading..."
+                    val text = call.argument<String>("text") ?: ""
+                    val intent = Intent(this@MainActivity, DownloadForegroundService::class.java).apply {{
+                        action = "START"
+                        putExtra("progress", progress)
+                        putExtra("title", title)
+                        putExtra("text", text)
                     }}
-                    "updateDownloadNotification" -> {{
-                        val progress = call.argument<Int>("progress") ?: -1
-                        val title = call.argument<String>("title") ?: "Downloading..."
-                        val text = call.argument<String>("text") ?: ""
-                        val intent = Intent(this@MainActivity, DownloadForegroundService::class.java).apply {{
-                            action = "UPDATE"
-                            putExtra("progress", progress)
-                            putExtra("title", title)
-                            putExtra("text", text)
-                        }}
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                        startForegroundService(intent)
+                    }} else {{
                         startService(intent)
-                        result.success(true)
                     }}
-                    "stopDownloadNotification" -> {{
-                        val intent = Intent(this@MainActivity, DownloadForegroundService::class.java).apply {{
-                            action = "STOP"
-                        }}
-                        startService(intent)
-                        result.success(true)
-                    }}
-                    "isNotificationSupported" -> {{
-                        result.success(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-                    }}
-                    else -> result.notImplemented()
+                    result.success(true)
                 }}
+                "updateDownloadNotification" -> {{
+                    val progress = call.argument<Int>("progress") ?: -1
+                    val title = call.argument<String>("title") ?: "Downloading..."
+                    val text = call.argument<String>("text") ?: ""
+                    val intent = Intent(this@MainActivity, DownloadForegroundService::class.java).apply {{
+                        action = "UPDATE"
+                        putExtra("progress", progress)
+                        putExtra("title", title)
+                        putExtra("text", text)
+                    }}
+                    startService(intent)
+                    result.success(true)
+                }}
+                "stopDownloadNotification" -> {{
+                    val intent = Intent(this@MainActivity, DownloadForegroundService::class.java).apply {{
+                        action = "STOP"
+                    }}
+                    startService(intent)
+                    result.success(true)
+                }}
+                "isNotificationSupported" -> {{
+                    result.success(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                }}
+                else -> result.notImplemented()
             }}
+        }}
 
         // yaas/storage channel - SAF folder picker
         storageChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, STORAGE_CHANNEL)
-            .setMethodCallHandler {{ call, result ->
-                when (call.method) {{
-                    "pickDirectory" -> {{
-                        pendingPickDirectoryResult = result
-                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {{
-                            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-                            // Optionally pre-select a directory
-                            putExtra(DocumentsContract.EXTRA_INITIAL_URI, getInitialPickUri())
-                        }}
-                        startActivityForResult(intent, PICK_DIRECTORY_REQUEST)
+        storageChannel?.setMethodCallHandler {{ call, result ->
+            when (call.method) {{
+                "pickDirectory" -> {{
+                    pendingPickDirectoryResult = result
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {{
+                        flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                        // Optionally pre-select a directory
+                        putExtra(DocumentsContract.EXTRA_INITIAL_URI, getInitialPickUri())
                     }}
-                    "getAppSpecificExternalDir" -> {{
-                        // Returns the app-specific external storage path (no permissions needed)
-                        val path = getExternalFilesDir(null)?.absolutePath
-                        result.success(path)
-                    }}
-                    else -> result.notImplemented()
+                    startActivityForResult(intent, PICK_DIRECTORY_REQUEST)
                 }}
+                "getAppSpecificExternalDir" -> {{
+                    // Returns the app-specific external storage path (no permissions needed)
+                    val path = getExternalFilesDir(null)?.absolutePath
+                    result.success(path)
+                }}
+                else -> result.notImplemented()
             }}
+        }}
     }}
 
     private fun getInitialPickUri(): Uri? {{
         // Start at the public Downloads folder
-        return Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).toUri()
+        val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        return Uri.fromFile(downloadsDir)
     }}
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {{
