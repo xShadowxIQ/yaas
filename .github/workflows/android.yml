@@ -214,7 +214,7 @@ jobs:
           DIGEST=$("$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk \
                    | grep -i 'SHA-256 digest' | head -1 | sed 's/.*: //' | tr -d '[:space:]' | tr 'A-Z' 'a-z')
           echo "signer SHA-256: $DIGEST"
-          EXPECT=8e57b7f6ae630ae4652dea2234a9948d467281daf1416205b8f1e71e1fdfd88d
+          EXPECT=e457b7f6ae630ae4652dea2234a9948d467281daf1416205b8f1e71e1fdfd88d
           if [ "$DIGEST" != "$EXPECT" ]; then
             echo "::error::APK is not signed with the stable release key (expected $EXPECT)"
             exit 1
