@@ -421,40 +421,71 @@ class _SinglePageState extends State<SinglePage> {
       messages.NavigationRailLabelVisibility.selected =>
         NavigationRailLabelType.selected,
     };
-    return Scaffold(
-        body: Row(
-      children: [
-        SafeArea(
-            child: NavigationRail(
-          backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
-          labelType: labelType,
-          destinations: destinations,
-          selectedIndex: pageIndex,
-          onDestinationSelected: (index) => setState(
-            () => _currentPageKey = pageDefinitions[index].key,
-          ),
-        )),
-        Expanded(
-          child: Column(
-            children: [
-              if (appState.coreVersionInfo?.releaseChannel == 'development' &&
-                  _currentPageKey != 'about')
-                const AppUpdateBanner(),
-              Expanded(
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 100),
-                  child: SizedBox.expand(
-                    key: ValueKey(_currentPageKey),
-                    child: pageDefinitions[pageIndex].buildContent(),
-                  ),
+
+    // Adaptive layout: NavigationRail (sidebar) for wide screens,
+    // NavigationBar (bottom nav) for narrow/portrait screens.
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isWide = constraints.maxWidth >= 600;
+        return Scaffold(
+          body: isWide
+              ? Row(
+                  children: [
+                    SafeArea(
+                      child: NavigationRail(
+                        backgroundColor:
+                            Theme.of(context).colorScheme.surfaceContainerLow,
+                        labelType: labelType,
+                        destinations: destinations,
+                        selectedIndex: pageIndex,
+                        onDestinationSelected: (index) => setState(
+                          () =>
+                              _currentPageKey = pageDefinitions[index].key,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: _buildPageBody(
+                        pageIndex,
+                        pageDefinitions,
+                        appState,
+                        _currentPageKey!,
+                      ),
+                    ),
+                  ],
+                )
+              : Column(
+                  children: [
+                    Expanded(
+                      child: _buildPageBody(
+                        pageIndex,
+                        pageDefinitions,
+                        appState,
+                        _currentPageKey!,
+                      ),
+                    ),
+                    SafeArea(
+                      child: NavigationBar(
+                        selectedIndex: pageIndex,
+                        onDestinationSelected: (index) => setState(
+                          () =>
+                              _currentPageKey = pageDefinitions[index].key,
+                        ),
+                        destinations: destinations
+                            .map(
+                              (d) => NavigationDestination(
+                                icon: d.icon,
+                                label: d.label,
+                              ),
+                            )
+                            .toList(),
+                      ),
+                    ),
+                  ],
                 ),
-              ),
-              const StatusBar(),
-            ],
-          ),
-        ),
-      ],
-    ));
+        );
+      },
+    );
   }
 
   int? _pageIndexForKey(
@@ -467,5 +498,30 @@ class _SinglePageState extends State<SinglePage> {
       }
     }
     return null;
+  }
+
+  Widget _buildPageBody(
+    int pageIndex,
+    List<AppPageDefinition> pageDefinitions,
+    AppState appState,
+    String currentPageKey,
+  ) {
+    return Column(
+      children: [
+        if (appState.coreVersionInfo?.releaseChannel == 'development' &&
+            currentPageKey != 'about')
+          const AppUpdateBanner(),
+        Expanded(
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 100),
+            child: SizedBox.expand(
+              key: ValueKey(currentPageKey),
+              child: pageDefinitions[pageIndex].buildContent(),
+            ),
+          ),
+        ),
+        const StatusBar(),
+      ],
+    );
   }
 }
