@@ -112,7 +112,14 @@ jobs:
                   block += '    <uses-permission android:name="%s" />\n' % name
           if block:
               text = re.sub(r"(<manifest[^>]*>)", r"\1\n" + block.rstrip("\n"), text, count=1)
-              open(path, "w", encoding="utf-8").write(text)
+          # Disable Impeller: its Vulkan backend crashes on devices without a
+          # usable Vulkan driver (the raster thread dies with SIGSEGV). Flutter
+          # then falls back to Skia/GLES, which works on those devices.
+          if "EnableImpeller" not in text:
+              text = re.sub(r"(<application\b[^>]*>)",
+                            r'\1\n        <meta-data android:name="io.flutter.embedding.android.EnableImpeller" android:value="false" />',
+                            text, count=1)
+          open(path, "w", encoding="utf-8").write(text)
           print(open(path, encoding="utf-8").read())
           PYEOF
 
