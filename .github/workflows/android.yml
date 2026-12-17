@@ -130,6 +130,7 @@ jobs:
       - name: Test new-repo download pipeline (real Rust core vs mock source server)
         run: |
           cargo test -p hub --lib downloader::repo::newrepo::pipeline_test -- --nocapture
+          cargo test -p hub --lib android_paths_tests -- --nocapture
 
       - name: rinf gen (generates Dart bindings + builds Rust lib for Android)
         run: |

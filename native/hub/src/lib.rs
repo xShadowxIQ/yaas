@@ -410,7 +410,19 @@ fn resolve_app_dir(portable_mode: bool) -> PathBuf {
 #[cfg(target_os = "android")]
 fn android_app_data_dir() -> Option<PathBuf> {
     let raw = std::fs::read_to_string("/proc/self/cmdline").ok()?;
-    let package = raw.trim_end_matches('\0').trim();
+    android_app_data_dir_from(&raw)
+}
+
+/// Derives the app-private data dir from an Android process name.
+///
+/// On Android the process name equals the application package name, so
+/// `/proc/self/cmdline` yields it and the per-app data dir can be derived
+/// (`/data/user/0/<package>/files`). Falls back to `/data/data/<package>/files`
+/// (the legacy symlink) when the primary path is missing.
+///
+/// Kept free of `#[cfg]` so it can be unit-tested on any host.
+fn android_app_data_dir_from(cmdline: &str) -> Option<PathBuf> {
+    let package = cmdline.trim_end_matches('\0').trim();
     if package.is_empty() || !package.contains('.') {
         return None;
     }
@@ -423,6 +435,28 @@ fn android_app_data_dir() -> Option<PathBuf> {
     // The dir may not exist yet; still return the canonical location so the
     // caller can create it.
     Some(PathBuf::from("/data/user/0").join(package).join("files"))
+}
+
+#[cfg(test)]
+mod android_paths_tests {
+    use super::*;
+
+    #[test]
+    fn derives_app_data_dir_from_process_name() {
+        let dir = android_app_data_dir_from("io.github.skrimix.yaas.yaas\0")
+            .expect("package name should resolve");
+        assert_eq!(
+            dir,
+            PathBuf::from("/data/user/0/io.github.skrimix.yaas.yaas/files")
+        );
+    }
+
+    #[test]
+    fn rejects_non_package_process_names() {
+        assert!(android_app_data_dir_from("").is_none());
+        assert!(android_app_data_dir_from("\0").is_none());
+        assert!(android_app_data_dir_from("surfaceflinger").is_none());
+    }
 }
 
 #[cfg(test)]
