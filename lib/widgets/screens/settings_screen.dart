@@ -251,7 +251,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// Native Android directory picker using Storage Access Framework (SAF).
   /// Returns a real filesystem path when possible, or a content URI string.
   Future<String?> _pickDirectoryNative(String currentValue, String label) async {
-    const channel = MethodChannel('yaas/storage');
+    final channel = MethodChannel('yaas/storage');
     try {
       final result = await channel.invokeMethod<String>('pickDirectory');
       if (result != null && result.isNotEmpty) {
@@ -273,7 +273,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// Useful as a default or fallback on Android.
   Future<String?> getAppSpecificExternalDir() async {
     if (!Platform.isAndroid) return null;
-    const channel = MethodChannel('yaas/storage');
+    final channel = MethodChannel('yaas/storage');
     try {
       return await channel.invokeMethod<String>('getAppSpecificExternalDir');
     } on PlatformException catch (_) {
