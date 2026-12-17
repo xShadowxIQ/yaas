@@ -150,6 +150,7 @@ jobs:
           KT=$(find android/app/src/main -name MainActivity.kt | head -1)
           echo "patching $KT"
           python3 scripts/patch_android_main_activity.py "$KT"
+          sed -n "75,95p" "$KT"  # diagnostics
 
       - name: Test new-repo download pipeline (real Rust core vs mock source server)
         run: |
