@@ -967,6 +967,9 @@ async fn remove_existing_path(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+mod pipeline_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

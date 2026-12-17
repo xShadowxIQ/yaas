@@ -90,6 +90,36 @@ jobs:
           sed -i 's/id("org.jetbrains.kotlin.android") version "[^"]*" apply false/id("org.jetbrains.kotlin.android") version "2.2.20" apply false/' android/settings.gradle.kts
           cat android/settings.gradle.kts
 
+      - name: Patch Android manifest with required permissions
+        run: |
+          # Flutter's template only declares INTERNET in the debug/profile
+          # manifests, so a RELEASE build ships without network access.
+          # The YAAS core needs: HTTP(S) to the source server, and mDNS
+          # multicast for local Meta Quest device discovery.
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          python3 - "$MANIFEST" <<'PYEOF'
+          import re, sys
+          path = sys.argv[1]
+          text = open(path, encoding="utf-8").read()
+          wanted = [
+              ("android.permission.INTERNET", None),
+              ("android.permission.ACCESS_WIFI_STATE", None),
+              ("android.permission.CHANGE_WIFI_MULTICAST_STATE", None),
+          ]
+          block = ""
+          for name, _ in wanted:
+              if 'android:name="%s"' % name not in text:
+                  block += '    <uses-permission android:name="%s" />\n' % name
+          if block:
+              text = re.sub(r"(<manifest[^>]*>)", r"\1\n" + block.rstrip("\n"), text, count=1)
+              open(path, "w", encoding="utf-8").write(text)
+          print(open(path, encoding="utf-8").read())
+          PYEOF
+
+      - name: Test new-repo download pipeline (real Rust core vs mock source server)
+        run: |
+          cargo test -p hub --lib downloader::repo::newrepo::pipeline_test -- --nocapture
+
       - name: rinf gen (generates Dart bindings + builds Rust lib for Android)
         run: |
           rinf gen
@@ -99,6 +129,15 @@ jobs:
         run: |
           flutter build apk --release
           ls -la build/app/outputs/flutter-apk/
+
+      - name: Verify APK permissions
+        run: |
+          # A Flutter RELEASE build ships without INTERNET unless the main
+          # manifest declares it (the template only adds it to debug/profile).
+          BADGING=$(aapt2 dump badging build/app/outputs/flutter-apk/app-release.apk)
+          echo "$BADGING" | grep -E "package:|sdkVersion|uses-permission"
+          echo "$BADGING" | grep -q "android.permission.INTERNET" \
+            || (echo "::error::APK is missing android.permission.INTERNET"; exit 1)
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
