@@ -474,7 +474,6 @@ fn android_app_external_dir() -> Option<PathBuf> {
     // The app-specific external storage path
     Some(PathBuf::from("/storage/emulated/0/Android/data").join(package).join("files"))
 }
-}
 
 #[cfg(test)]
 mod tests {
