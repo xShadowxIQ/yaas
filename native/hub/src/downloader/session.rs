@@ -271,6 +271,7 @@ impl DownloaderSession {
             }
         };
         self.publish_catalog(result.clone()).await;
+        self.maybe_auto_download_test(&result).await;
         if !result.apps.is_empty() {
             match cloud_api::load_popularity_for_apps(&self.http_client, &mut result.apps).await {
                 Ok(()) => {
@@ -286,6 +287,54 @@ impl DownloaderSession {
                     );
                 }
             }
+        }
+    }
+
+    /// The application data directory.
+    ///
+    /// The repository cache lives in `<app-dir>/downloader_cache/<config-id>`.
+    fn app_dir(&self) -> Option<PathBuf> {
+        self.cache_dir.parent().and_then(|dir| dir.parent()).map(|dir| dir.to_path_buf())
+    }
+
+    /// Test hook: downloads a release automatically when
+    /// `<app-dir>/auto_download_test.json` names it.
+    ///
+    /// The file is never present in normal operation, so this is a no-op unless
+    /// a test explicitly opts in. It exists so the download path (manifest ->
+    /// blob -> staged/streamed download -> decrypt -> extract) can be verified
+    /// on a real device without driving the UI.
+    async fn maybe_auto_download_test(&self, catalog: &repo::RepoAppList) {
+        let Some(app_dir) = self.app_dir() else { return; };
+        let hook_path = app_dir.join("auto_download_test.json");
+        let Ok(raw) = tokio::fs::read_to_string(&hook_path).await else { return; };
+        let Ok(spec) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            warn!(path = %hook_path.display(), "auto-download test hook: invalid JSON");
+            return;
+        };
+        let Some(release) = spec.get("release_name").and_then(|value| value.as_str()) else {
+            warn!(path = %hook_path.display(), "auto-download test hook: missing release_name");
+            return;
+        };
+        let Some(app) = catalog.apps.iter().find(|app| app.full_name == release) else {
+            warn!(release = %release, "auto-download test hook: release not found in catalog");
+            return;
+        };
+        let package = match PackageName::parse(&app.true_package_name) {
+            Ok(package) => package,
+            Err(error) => {
+                warn!(error = %error, "auto-download test hook: invalid package name");
+                return;
+            }
+        };
+        info!(release = %release, "auto-download test hook: starting download");
+        let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        match self
+            .download_app(release.to_string(), package, progress_tx, self.cancel_token.clone())
+            .await
+        {
+            Ok(_) => info!(release = %release, "auto-download test hook: download finished"),
+            Err(error) => warn!(error = %error, "auto-download test hook: download failed"),
         }
     }
 
