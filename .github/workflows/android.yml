@@ -122,9 +122,10 @@ jobs:
               text = re.sub(r"(<manifest[^>]*>)", r"\1\n" + block.rstrip("\n"), text, count=1)
           # Also add the foreground service declaration inside <application>
           if 'android:name=".DownloadForegroundService"' not in text:
+              service_decl = '    <service android:name=".DownloadForegroundService" android:foregroundServiceType="dataSync" android:exported="false" />'
               text = re.sub(
                   r"(<application[^>]*>)",
-                  r"\1\n        <service android:name=".DownloadForegroundService" android:foregroundServiceType="dataSync" android:exported="false" />",
+                  r"\1\n" + service_decl,
                   text,
                   count=1
               )
