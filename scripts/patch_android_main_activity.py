@@ -93,7 +93,7 @@ class DownloadForegroundService : Service() {{
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, progress, progress < 0)
-            .setCategory(NotificationCompat.CATEGORY_DOWNLOAD)
+            .setCategory(Notification.CATEGORY_DOWNLOAD)
             .build()
     }}
 
