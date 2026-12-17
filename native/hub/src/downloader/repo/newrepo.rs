@@ -42,6 +42,21 @@ const LOCAL_DOWNLOAD_METADATA_PATHS: [&str; 2] = ["metadata.json", "release.json
 const STAGED_DOWNLOAD_WORKERS: usize = 4;
 const STAGED_MIN_PART_SIZE: u64 = 32 * 1024 * 1024;
 const PARTIAL_DIR_NAME: &str = ".yaas_partial";
+
+/// Directory holding staged-download containers that outlive the process so an
+/// interrupted download can resume.
+///
+/// Namespaced per destination folder: the downloads parent is shared by every
+/// app, and a plain `.yaas_partial/<blob>` there let one finished download
+/// delete another app's in-progress partial. The destination folder name is
+/// unique per app, so concurrent downloads — and parallel tests that happen to
+/// share a parent directory — never see each other's files.
+pub(crate) fn partial_dir_for(destination_parent: &Path, destination_name: &str) -> PathBuf {
+    destination_parent
+        .join(PARTIAL_DIR_NAME)
+        .join(sanitize_filename::sanitize(destination_name))
+}
+
 const RETRY_INITIAL_DELAY: Duration = Duration::from_secs(2);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 const STREAMED_MAX_ATTEMPTS: u32 = 8;
@@ -293,7 +308,11 @@ impl NewRepo {
         let temp_dir = create_temp_dir(destination_parent, app_full_name)?;
         let temp_dir_path = temp_dir.path();
         debug!(path = %temp_dir_path.display(), "Created temporary extraction directory");
-        let partial_dir = destination_parent.join(PARTIAL_DIR_NAME);
+        let destination_name = destination_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow!("Download destination must have a file name"))?;
+        let partial_dir = partial_dir_for(destination_parent, destination_name);
         let partial = resume::PartialDownload::new(&partial_dir, &manifest.yarc_id);
         let blob_url = self.blob_url(&manifest.yarc_id);
 

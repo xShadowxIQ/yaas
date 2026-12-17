@@ -170,8 +170,9 @@ discovery (`mDNS: search started: _adb-tls-connect._tcp.local. on 2 interfaces`)
 
 ## Resumable downloads (download-manager behaviour)
 
-Staged downloads write the container to `<downloads>/.yaas_partial/<blob_id>.part`
-together with a `<blob_id>.state` marker listing the completed byte ranges.
+Staged downloads write the container to
+`<downloads>/.yaas_partial/<app folder>/<blob_id>.part` together with a
+`<blob_id>.state` marker listing the completed byte ranges.
 Every range request retries with exponential backoff (2s → 30s) while the task
 is active, so a dropped connection shows
 `Waiting for network (resuming download)` in the notification and continues

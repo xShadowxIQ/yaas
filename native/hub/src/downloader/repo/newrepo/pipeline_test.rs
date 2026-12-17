@@ -460,7 +460,10 @@ async fn staged_download_resumes_partial_container_from_disk() {
 
     let blob_len = fixtures.blob_yarc.len();
     let half = blob_len / 2;
-    let partial_dir = destination.path().parent().unwrap().join(".yaas_partial");
+    let partial_dir = super::partial_dir_for(
+        destination.path().parent().expect("destination parent"),
+        destination.path().file_name().expect("destination name").to_str().expect("utf-8 destination name"),
+    );
     std::fs::create_dir_all(&partial_dir).expect("create partial dir");
     std::fs::write(
         partial_dir.join(format!("{}.{PART_FILE_SUFFIX}", fixtures.blob_id)),
