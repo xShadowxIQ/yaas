@@ -580,15 +580,56 @@ impl AdbDevice {
                 .await
                 .context("Failed to uninstall existing package before install")?;
         }
-        let obb_dir = entries.iter().find_map(|e| {
+        // OBB data lives in a top-level dir named after the package. Match
+        // case-insensitively (shared storage / zips can change case); if no
+        // such dir exists, fall back to a top-level dir whose only content is
+        // OBB files, so the OBB still reaches
+        // `/sdcard/Android/obb/<package_name>` instead of staying behind.
+        let mut obb_dir = entries.iter().find_map(|e| {
             if e.path().is_dir() {
                 e.file_name()
                     .to_str()
-                    .and_then(|n| if n == package_name { Some(e.path()) } else { None })
+                    .and_then(|n| if n.eq_ignore_ascii_case(package_name) { Some(e.path()) } else { None })
             } else {
                 None
             }
         });
+        if obb_dir.is_none() {
+            for entry in entries.iter().filter(|e| e.path().is_dir()) {
+                let mut dir = match tokio::fs::read_dir(entry.path()).await {
+                    Ok(dir) => dir,
+                    Err(_) => continue,
+                };
+                let mut only_obb_files = true;
+                let mut has_file = false;
+                loop {
+                    match dir.next_entry().await {
+                        Ok(Some(child)) => {
+                            has_file = true;
+                            let is_obb = child.path().is_file()
+                                && child
+                                    .path()
+                                    .extension()
+                                    .and_then(|ext| ext.to_str())
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("obb"));
+                            if !is_obb {
+                                only_obb_files = false;
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            only_obb_files = false;
+                            break;
+                        }
+                    }
+                }
+                if only_obb_files && has_file {
+                    obb_dir = Some(entry.path());
+                    break;
+                }
+            }
+        }
 
         send_progress(&progress_sender, "Installing APK", Some(0.0));
         let install_progress_scale = if obb_dir.is_some() { 0.5 } else { 1.0 };

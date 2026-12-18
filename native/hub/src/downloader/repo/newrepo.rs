@@ -325,6 +325,24 @@ impl NewRepo {
             .await
             .with_context(|| format!("Failed to create {}", destination_parent.display()))?;
 
+        // Peak space is the staged `.part` container plus the extracted tree:
+        // the `.part` is only removed after the verified extraction is swapped
+        // into place. Fail before downloading rather than hitting ENOSPC
+        // halfway through on shared storage.
+        let required_space = manifest
+            .yarc_size
+            .checked_add(manifest.plaintext_size)
+            .ok_or_else(|| anyhow!("Package size overflow while checking free space"))?;
+        if let Some(available) = destination_parent_available_space(destination_parent).await {
+            ensure!(
+                available >= required_space,
+                "Not enough free space in {}: {} available, {} required",
+                destination_parent.display(),
+                humansize::format_size(available, humansize::DECIMAL),
+                humansize::format_size(required_space, humansize::DECIMAL),
+            );
+        }
+
         let temp_dir = create_temp_dir(destination_parent, app_full_name)?;
         let temp_dir_path = temp_dir.path();
         debug!(path = %temp_dir_path.display(), "Created temporary extraction directory");
@@ -414,6 +432,10 @@ impl NewRepo {
         }
         .await;
 
+        // Only clean up on success: `PartialDownload::cleanup` deletes both the
+        // `.part` and the resume state, so running it on a failed/cancelled
+        // transfer would throw away the partial progress that the next
+        // attempt resumes from (and that the free-space guard accounts for).
         if download_result.is_ok() {
             if let Err(error) = partial.cleanup().await {
                 warn!(
@@ -854,6 +876,109 @@ fn create_temp_dir(destination_parent: &Path, app_full_name: &str) -> Result<Tem
         })
 }
 
+/// Best-effort free-space check for the download destination. Uses `df`
+/// (POSIX output: 512-byte blocks) so it works on Android device paths and
+/// host paths alike without pulling in a new crate dependency. Returns `None`
+/// when the filesystem cannot be queried; the guard never blocks a download
+/// on a platform where the check is unavailable.
+async fn destination_parent_available_space(path: &Path) -> Option<u64> {
+    // `std::process` (blocking) runs on the blocking pool; tokio's `process`
+    // feature is not enabled in this crate.
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let output = std::process::Command::new("df")
+            .arg("-Pk")
+            .arg(&path)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8(output.stdout).ok()?;
+        let line = stdout.lines().nth(1)?;
+        let available_kib: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+        available_kib.checked_mul(1024)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Swaps `temp_dir` into `destination_dir`, preferring a single rename and
+/// falling back to an entry-by-entry copy when rename is unavailable (FUSE /
+/// shared storage can refuse directory renames with EBUSY/EPERM/EXDEV).
+async fn rename_or_copy(temp_dir: &Path, destination_dir: &Path) -> Result<()> {
+    if fs::rename(temp_dir, destination_dir).await.is_ok() {
+        return Ok(());
+    }
+    if destination_dir.exists() {
+        remove_existing_path(destination_dir).await?;
+    }
+    copy_directory_recursive(temp_dir, destination_dir)
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to copy {} to {}",
+                temp_dir.display(),
+                destination_dir.display()
+            )
+        })?;
+    fs::remove_dir_all(temp_dir).await.with_context(|| {
+        format!("Failed to remove {} after copy", temp_dir.display())
+    })?;
+    Ok(())
+}
+
+async fn copy_directory_recursive(source_dir: &Path, destination_dir: &Path) -> Result<()> {
+    fs::create_dir_all(destination_dir)
+        .await
+        .with_context(|| format!("Failed to create {}", destination_dir.display()))?;
+    let mut dir = fs::read_dir(source_dir)
+        .await
+        .with_context(|| format!("Failed to read {}", source_dir.display()))?;
+    while let Some(entry) = dir.next_entry().await? {
+        let source_path = entry.path();
+        let destination_path = destination_dir.join(entry.file_name());
+        let file_type = entry.file_type().await?;
+        if file_type.is_dir() {
+            Box::pin(copy_directory_recursive(&source_path, &destination_path)).await?;
+        } else if file_type.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&source_path).await?;
+                let _ = fs::remove_file(&destination_path).await;
+                tokio::fs::symlink(target, &destination_path).await.with_context(|| {
+                    format!(
+                        "Failed to create symlink {}",
+                        destination_path.display()
+                    )
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::copy(&source_path, &destination_path).await.with_context(|| {
+                    format!(
+                        "Failed to copy {} to {}",
+                        source_path.display(),
+                        destination_path.display()
+                    )
+                })?;
+            }
+        } else {
+            fs::copy(&source_path, &destination_path)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to copy {} to {}",
+                        source_path.display(),
+                        destination_path.display()
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
 async fn replace_directory(temp_dir: &Path, destination_dir: &Path) -> Result<()> {
     if destination_dir.exists() {
         // Move the old tree aside in one rename instead of deleting it in place
@@ -870,7 +995,7 @@ async fn replace_directory(temp_dir: &Path, destination_dir: &Path) -> Result<()
         let _ = fs::remove_dir_all(&aside).await;
         match fs::rename(destination_dir, &aside).await {
             Ok(()) => {
-                if let Err(error) = fs::rename(temp_dir, destination_dir).await {
+                if let Err(error) = rename_or_copy(temp_dir, destination_dir).await {
                     let _ = fs::rename(&aside, destination_dir).await;
                     return Err(error).with_context(|| {
                         format!(
@@ -898,7 +1023,7 @@ async fn replace_directory(temp_dir: &Path, destination_dir: &Path) -> Result<()
         }
     }
 
-    fs::rename(temp_dir, destination_dir).await.with_context(|| {
+    rename_or_copy(temp_dir, destination_dir).await.with_context(|| {
         format!(
             "Failed to replace {} with {}",
             destination_dir.display(),
