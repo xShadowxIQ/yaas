@@ -48,6 +48,8 @@ const PROGRESS_INTERVAL_MILLIS: u128 = 500;
 const SPEED_SAMPLE_WINDOW: Duration = Duration::from_secs(4);
 /// How often the in-flight byte offset is written to the state file.
 const IN_FLIGHT_PERSIST_INTERVAL: Duration = Duration::from_secs(1);
+/// How often a download progress line is written to the native log.
+const LOG_PROGRESS_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Persistent partial download of a single YARC container.
 #[derive(Debug, Clone)]
@@ -359,6 +361,12 @@ async fn download_intervals(
         };
 
         ensure_not_cancelled(cancellation_token)?;
+        info!(
+            range_index = range.index,
+            range_start = range.start,
+            range_end = range.end,
+            "Downloading range"
+        );
         let mut offset = start;
         let mut delay = super::RETRY_INITIAL_DELAY;
         let mut attempts = 0_u32;
@@ -387,6 +395,12 @@ async fn download_intervals(
                 Ok(written) => {
                     offset += written;
                     if offset > end {
+                        info!(
+                            range_index = range.index,
+                            range_start = start,
+                            range_end = end,
+                            "Range completed"
+                        );
                         tracker.clear_in_flight(start, end).await;
                         tracker.mark_complete(start, end, &downloaded_bytes).await?;
                         break;
@@ -503,8 +517,16 @@ async fn download_interval(
 
     let status = response.status();
     if status != reqwest::StatusCode::PARTIAL_CONTENT {
+        // A server that answers 200 instead of 206 ignored the Range header:
+        // the staged path can never work against it, but a full streamed
+        // download can. Tag the error so the caller can fall back.
+        let marker = if status.is_success() {
+            super::RANGE_UNSUPPORTED_MARKER
+        } else {
+            ""
+        };
         return Err(DownloadError::permanent(anyhow!(
-            "Package range {start}-{end} returned HTTP {status}, expected 206 Partial Content"
+            "{marker}Package range {start}-{end} returned HTTP {status}, expected 206 Partial Content"
         )));
     }
     validate_content_range(
@@ -522,6 +544,10 @@ async fn download_interval(
         .await
         .map_err(|error| DownloadError::permanent(error))?;
     let mut written = 0_u64;
+    // Progress logging: the native log used to go silent for the whole
+    // transfer, so a stalled download looked like a dead app. Emit a line
+    // every few seconds with the bytes received for this range.
+    let mut last_log = std::time::Instant::now();
     let mut stream = response.bytes_stream();
     loop {
         let chunk = tokio::select! {
@@ -549,6 +575,21 @@ async fn download_interval(
         // restart continues near this offset instead of re-downloading it.
         let committed = (start + written).saturating_sub(interval_start);
         tracker.set_in_flight(interval_start, interval_end, committed).await;
+        if last_log.elapsed() >= LOG_PROGRESS_INTERVAL {
+            let elapsed = last_log.elapsed().as_secs_f64();
+            info!(
+                range_start = interval_start,
+                range_end = interval_end,
+                received_bytes = written,
+                rate_kbps = if elapsed > 0.0 {
+                    ((written as f64 / elapsed) / 1024.0) as u64
+                } else {
+                    0
+                },
+                "Download progress"
+            );
+            last_log = std::time::Instant::now();
+        }
     }
     // A short body means the connection dropped mid-transfer: retry the range
     // from the last committed offset instead of failing the download.

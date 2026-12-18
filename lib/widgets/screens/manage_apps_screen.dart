@@ -854,7 +854,7 @@ class _ManageAppsScreenState extends State<ManageAppsScreen> {
                 ],
               ),
               trailing: FilledButton.icon(
-                icon: const Icon(Icons.install),
+                icon: const Icon(Icons.install_mobile),
                 label: Text(l10n.install),
                 onPressed: () => _installDownload(entry),
               ),

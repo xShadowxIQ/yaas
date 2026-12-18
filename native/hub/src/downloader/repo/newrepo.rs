@@ -60,6 +60,10 @@ impl std::fmt::Display for HeadersTimeoutError {
 impl std::error::Error for HeadersTimeoutError {}
 const LOCAL_DOWNLOAD_METADATA_PATHS: [&str; 2] = ["metadata.json", "release.json"];
 const STAGED_DOWNLOAD_WORKERS: usize = 4;
+/// Marker used in the error chain when the server ignored the Range header
+/// (answered 200 instead of 206) so the staged path can fall back to a full
+/// streamed download.
+pub(crate) const RANGE_UNSUPPORTED_MARKER: &str = "RANGE_NOT_SUPPORTED: ";
 const STAGED_MIN_PART_SIZE: u64 = 32 * 1024 * 1024;
 const PARTIAL_DIR_NAME: &str = ".yaas_partial";
 
@@ -399,7 +403,7 @@ impl NewRepo {
                         "Starting staged package download"
                     );
                     send_status(&progress_tx, "Downloading package...");
-                    resume::download_package_staged_resumable(
+                    match resume::download_package_staged_resumable(
                         http_client,
                         &blob_url,
                         &partial,
@@ -408,21 +412,56 @@ impl NewRepo {
                         cancellation_token.clone(),
                     )
                     .await
-                    .context("Failed to download package")?;
-
-                    ensure_not_cancelled(&cancellation_token)?;
-                    send_status(&progress_tx, "Extracting package...");
-                    debug!(
-                        path = %partial.part_path().display(),
-                        "Starting staged package extraction"
-                    );
-                    let package_file = fs::File::open(partial.part_path())
-                        .await
-                        .with_context(|| format!("Failed to open {}", partial.part_path().display()))?;
-                    YarcReader::new(yarc_key)
-                        .extract_to_directory(package_file, &temp_dir_path)
-                        .await
-                        .context("Failed to extract YARC package")?;
+                    {
+                        Ok(()) => {
+                            ensure_not_cancelled(&cancellation_token)?;
+                            send_status(&progress_tx, "Extracting package...");
+                            debug!(
+                                path = %partial.part_path().display(),
+                                "Starting staged package extraction"
+                            );
+                            let package_file = fs::File::open(partial.part_path())
+                                .await
+                                .with_context(|| {
+                                    format!("Failed to open {}", partial.part_path().display())
+                                })?;
+                            YarcReader::new(yarc_key)
+                                .extract_to_directory(package_file, &temp_dir_path)
+                                .await
+                                .context("Failed to extract YARC package")?;
+                        }
+                        Err(error) => {
+                            let chain = format!("{error:#}");
+                            if !chain.contains(RANGE_UNSUPPORTED_MARKER) {
+                                Err(error).context("Failed to download package")?;
+                            }
+                            // The server ignored the Range header (answered 200
+                            // instead of 206), so the staged/range path can
+                            // never work against it. Fall back to one full
+                            // streamed download instead of failing the task.
+                            warn!(
+                                url = %blob_url,
+                                "Server ignored the Range header; falling back to a full streamed download"
+                            );
+                            send_status(
+                                &progress_tx,
+                                "Server does not support range requests, downloading the full file...",
+                            );
+                            // The staged attempt left an unused .part behind.
+                            let _ = partial.cleanup().await;
+                            download_package_streamed_with_retry(
+                                http_client,
+                                &blob_url,
+                                temp_dir_path,
+                                yarc_key,
+                                manifest.yarc_size,
+                                progress_tx.clone(),
+                                cancellation_token.clone(),
+                            )
+                            .await
+                            .context("Failed to download package")?;
+                        }
+                    }
                 }
                 DownloadMode::Streamed => {
                     download_package_streamed_with_retry(
