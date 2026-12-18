@@ -430,6 +430,7 @@ async fn request_with_retry(
         if let Some(range) = range {
             request = request.header(reqwest::header::RANGE, range);
         }
+        let mut last_error = String::new();
         match send_with_cancellation(request, url, cancellation_token).await {
             Ok(response) => {
                 let status = response.status();
@@ -441,9 +442,11 @@ async fn request_with_retry(
                 if !is_retryable_status(status) {
                     return Err(anyhow!("Request to {url} failed with HTTP {status}"));
                 }
+                last_error = format!("HTTP {status}");
                 warn!(url, attempt, status = %status, "Transient HTTP status, retrying");
             }
             Err(error) => {
+                last_error = format!("{error:#}");
                 let retryable = error
                     .downcast_ref::<reqwest::Error>()
                     .map(is_transient_request_error)
@@ -458,16 +461,19 @@ async fn request_with_retry(
         attempt += 1;
         if attempt >= STAGED_MAX_ATTEMPTS {
             return Err(anyhow!(
-                "Request to {url} failed after {attempt} attempts (transient network errors)"
+                "Request to {url} failed after {attempt} attempts (last error: {last_error})"
             ));
         }
+        let waiting = if range.is_some() {
+            "resuming download"
+        } else {
+            "waiting for network"
+        };
         send_status(
             progress_tx,
-            if range.is_some() {
-                "Waiting for network (resuming download)"
-            } else {
-                "Waiting for network"
-            },
+            format!(
+                "Waiting for network ({waiting}, attempt {attempt}/{STAGED_MAX_ATTEMPTS}, last error: {last_error})"
+            ),
         );
         tokio::select! {
             _ = cancellation_token.cancelled() => bail!("Operation cancelled"),
