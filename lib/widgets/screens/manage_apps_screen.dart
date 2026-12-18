@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import '../../src/l10n/app_localizations.dart';
 import 'package:flutter/services.dart';
@@ -77,6 +79,8 @@ class _ManageAppsScreenState extends State<ManageAppsScreen> {
   List<InstalledPackage>? _cachedOtherApps;
   List<InstalledPackage>? _cachedSystemApps;
   List<InstalledPackage>? _installedPackages;
+  List<DownloadEntry> _downloads = const [];
+  StreamSubscription<dynamic>? _downloadsSub;
   bool _initialized = false;
   final Map<AppCategory, ScrollController> _scrollControllers = {
     for (final c in AppCategory.values) c: ScrollController(),
@@ -107,6 +111,10 @@ class _ManageAppsScreenState extends State<ManageAppsScreen> {
       controller.addListener(listener);
       _scrollListeners[category] = listener;
     }
+    _loadDownloads();
+    _downloadsSub = DownloadsChanged.rustSignalStream.listen((_) {
+      if (mounted) _loadDownloads();
+    });
   }
 
   @override
@@ -138,6 +146,7 @@ class _ManageAppsScreenState extends State<ManageAppsScreen> {
 
   @override
   void dispose() {
+    _downloadsSub?.cancel();
     HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
     _isShiftPressedNotifier.dispose();
     for (final c in AppCategory.values) {
@@ -166,6 +175,17 @@ class _ManageAppsScreenState extends State<ManageAppsScreen> {
     _cachedVrApps = _getFilteredApps(packages, AppCategory.vr);
     _cachedOtherApps = _getFilteredApps(packages, AppCategory.other);
     _cachedSystemApps = _getFilteredApps(packages, AppCategory.system);
+  }
+
+  Future<void> _loadDownloads() async {
+    GetDownloadsRequest().sendSignalToRust();
+    GetDownloadsResponse.rustSignalStream.take(1).listen((event) {
+      if (!mounted) return;
+      final msg = event.message;
+      setState(() {
+        _downloads = msg.error == null ? msg.entries : const [];
+      });
+    });
   }
 
   bool _hasUpdateAvailable(
@@ -811,6 +831,44 @@ class _ManageAppsScreenState extends State<ManageAppsScreen> {
     );
   }
 
+  Widget _buildPendingDownloads(List<DownloadEntry> pending) {
+    if (pending.isEmpty) return const SizedBox.shrink();
+    final l10n = AppLocalizations.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final entry in pending)
+          Card(
+            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+            child: ListTile(
+              title: Text(entry.name),
+              subtitle: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                      '${l10n.detailsPackageName} ${entry.packageName ?? ''}'),
+                  Text(
+                      '${l10n.detailsVersion} ${entry.versionCode?.toString() ?? ''}'),
+                ],
+              ),
+              trailing: FilledButton.icon(
+                icon: const Icon(Icons.install),
+                label: Text(l10n.install),
+                onPressed: () => _installDownload(entry),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Future<void> _installDownload(DownloadEntry entry) async {
+    final size = entry.totalSize.toInt();
+    final proceed = await SideloadUtils.confirmIfLowSpace(context, size);
+    if (!proceed) return;
+    SideloadUtils.installApp(entry.path, true);
+  }
+
   @override
   Widget build(BuildContext context) {
     return Consumer2<DeviceState, CloudAppsState>(
@@ -824,6 +882,16 @@ class _ManageAppsScreenState extends State<ManageAppsScreen> {
         }
 
         _updateCachedLists(deviceState.device?.installedPackages);
+
+        final installedNames = (deviceState.device?.installedPackages ??
+                const <InstalledPackage>[])
+            .map((p) => p.packageName)
+            .whereType<String>()
+            .toSet();
+        final pending = _downloads
+            .where((e) =>
+                e.packageName == null || !installedNames.contains(e.packageName))
+            .toList();
 
         final currentApps = _sortApps(
           List.of(switch (_selectedCategory) {
@@ -906,7 +974,12 @@ class _ManageAppsScreenState extends State<ManageAppsScreen> {
             },
             child: Container(
               key: ValueKey<AppCategory>(_selectedCategory),
-              child: _buildAppList(currentApps),
+              child: Column(
+                children: [
+                  Expanded(child: _buildAppList(currentApps)),
+                  _buildPendingDownloads(pending),
+                ],
+              ),
             ),
           ),
         );
