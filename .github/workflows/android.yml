@@ -196,8 +196,29 @@ jobs:
           # The universal APK is ~112 MB, which is painful to download on a
           # phone and easy to corrupt in transit. Build per-ABI APKs too:
           # the arm64 one is ~45 MB and is what a modern phone wants.
-          flutter build apk --release --build-number=${{ vars.ANDROID_VERSION_CODE || '80' }}
-          flutter build apk --release --split-per-abi --build-number=${{ vars.ANDROID_VERSION_CODE || '80' }}
+          #
+          # Maven Central / the Gradle Plugin Portal intermittently answer
+          # "429 Too Many Requests" while resolving the Kotlin/AGP plugin
+          # artifacts. That is upstream rate limiting, not a code defect, and
+          # it kills the whole release build on its own. Retry with backoff
+          # (flutter's built-in retry only fires once and also hits the 429).
+          CODE="${{ vars.ANDROID_VERSION_CODE || '80' }}"
+          build_apks() {
+            flutter build apk --release --build-number="$CODE" || return 1
+            flutter build apk --release --split-per-abi --build-number="$CODE" || return 1
+          }
+          for attempt in 1 2 3 4; do
+            if build_apks; then
+              echo "APK build succeeded on attempt $attempt"
+              break
+            fi
+            if [ "$attempt" = "4" ]; then
+              echo "::error::APK build failed after 4 attempts"
+              exit 1
+            fi
+            echo "::warning::APK build failed (attempt $attempt); retrying in 60s"
+            sleep 60
+          done
           ls -la build/app/outputs/flutter-apk/
 
       - name: Verify APK permissions, version and signer
