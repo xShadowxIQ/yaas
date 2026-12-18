@@ -65,6 +65,11 @@ impl DownloaderSession {
     ) -> Arc<Self> {
         let http_client = reqwest::Client::builder()
             .user_agent(crate::USER_AGENT)
+            // Persist Cloudflare/bot-management + clearance cookies across the
+            // config/list/manifest/blob hosts (start. vs yafiles. share the
+            // .741988.xyz zone). Without a shared jar the blob range requests
+            // go out cookieless and get challenged/throttled at 0 bytes.
+            .cookie_store(true)
             // A black-holed connect (mobile handoff, dead route) must error into
             // the retry path instead of hanging the OS TCP timeout.
             .connect_timeout(Duration::from_secs(10))
