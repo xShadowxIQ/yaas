@@ -30,6 +30,7 @@ class SettingsState extends ChangeNotifier {
     popularityRange: PopularityRange.day7,
     autoReinstallOnConflict: true,
     autoBackupOnUninstall: true,
+    setupCompleted: false,
     experimentalNativeCast: false,
     donatedApps: const [],
   );

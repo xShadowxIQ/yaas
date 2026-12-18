@@ -139,6 +139,8 @@ pub(crate) struct Settings {
     pub auto_reinstall_on_conflict: bool,
     /// Back up available app data before explicit uninstalls.
     pub auto_backup_on_uninstall: bool,
+    /// Whether the first-run folder setup wizard has been completed.
+    pub setup_completed: bool,
     /// Enable the experimental native casting feature
     pub experimental_native_cast: bool,
     /// Apps already uploaded through app donation
@@ -208,6 +210,7 @@ impl Default for Settings {
             popularity_range: PopularityRange::default(),
             auto_reinstall_on_conflict: true,
             auto_backup_on_uninstall: true,
+            setup_completed: false,
             experimental_native_cast: false,
             donated_apps: Vec::new(),
         }

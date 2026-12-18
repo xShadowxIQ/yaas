@@ -7,6 +7,7 @@ import '../../utils/theme_utils.dart' as app_theme;
 import 'package:file_picker/file_picker.dart';
 import 'package:provider/provider.dart';
 import '../../src/bindings/bindings.dart';
+import '../../src/storage_channel.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../providers/settings_state.dart';
 import '../../navigation.dart';
@@ -249,23 +250,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  /// Native Android directory picker using Storage Access Framework (SAF).
-  /// Returns a real filesystem path when possible, or a content URI string.
+  /// Native Android directory picker (SAF), extracted to [StorageChannel].
   Future<String?> _pickDirectoryNative(String currentValue, String label) async {
-    final channel = MethodChannel('yaas/storage');
-    try {
-      final result = await channel.invokeMethod<String>('pickDirectory');
-      if (result != null && result.isNotEmpty) {
-        return result;
-      }
-    } on PlatformException catch (e) {
-      debugPrint('[Settings] Native directory picker error: $e');
-      if (mounted) {
-        final l10n = AppLocalizations.of(context);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(l10n.settingsErrorLoading)),
-        );
-      }
+    final result = await StorageChannel.pickDirectory();
+    if (result != null && result.isNotEmpty) {
+      return result;
+    }
+    if (mounted) {
+      final l10n = AppLocalizations.of(context);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(l10n.settingsErrorLoading)),
+      );
     }
     return null;
   }
