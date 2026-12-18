@@ -793,20 +793,56 @@ async fn unpack_tar_ignore_permissions<R: AsyncRead + Unpin + Send + 'static>(
     let mut directories = Vec::new();
     while let Some(entry) = entries.next().await {
         let mut entry = entry?;
+        let entry_path = entry.path()?.to_path_buf();
         if entry.header().entry_type() == async_tar::EntryType::Directory {
-            directories.push(entry);
+            directories.push(entry_path.clone());
         } else {
+            let target = safe_archive_join(directory, &entry_path)?;
             // Restoring mode bits on shared storage fails with EACCES and
-            // would fail the download, so skip them here.
+            // would fail the download, so skip them here (async-tar still
+            // chmods, but with the mode bits masked).
             entry.set_preserve_permissions(false);
-            entry.unpack_in(directory).await?;
+            match entry.unpack_in(directory).await {
+                Ok(_) => {}
+                Err(error)
+                    if error.kind() == ErrorKind::PermissionDenied && target.exists() =>
+                {
+                    tracing::debug!(
+                        path = %target.display(),
+                        "Skipped archive metadata that shared storage refused"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
-    for mut directory_entry in directories {
-        directory_entry.set_preserve_permissions(false);
-        directory_entry.unpack_in(directory).await?;
+    // async-tar applies permissions with a path-based `set_permissions` for
+    // directory entries even when `preserve_permissions` is false (it only
+    // masks the mode bits), and FUSE on shared storage refuses that with
+    // EACCES — which aborted finished extractions. Directories only need to
+    // exist; timestamps are restored later from the release manifest.
+    for entry_path in directories {
+        let target = safe_archive_join(directory, &entry_path)?;
+        fs::create_dir_all(target).await?;
     }
     Ok(())
+}
+
+/// Joins an archive-relative path onto `directory`, rejecting absolute paths
+/// and parent traversal (the same safety rules `Entry::unpack_in` enforces).
+#[cfg(target_os = "android")]
+fn safe_archive_join(directory: &Path, relative: &Path) -> io::Result<PathBuf> {
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("unsafe path in archive: {}", relative.display()),
+        ));
+    }
+    Ok(directory.join(relative))
 }
 
 #[derive(Clone)]

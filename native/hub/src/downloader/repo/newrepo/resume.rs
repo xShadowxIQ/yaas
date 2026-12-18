@@ -311,6 +311,24 @@ impl PartialTracker {
         }
     }
 
+    /// Bytes of the whole package durably on disk: completed ranges plus the
+    /// committed portion of in-flight ranges. Unlike the `downloaded_bytes`
+    /// counter (which only moves when a whole range finishes) this advances
+    /// continuously, so the UI progress bar moves smoothly.
+    async fn progress_bytes(&self) -> u64 {
+        let state = self.state.lock().await;
+        state
+            .completed
+            .iter()
+            .map(|(start, end)| end - start + 1)
+            .sum::<u64>()
+            + state
+                .in_flight
+                .iter()
+                .map(|(_start, _end, offset)| *offset)
+                .sum::<u64>()
+    }
+
     /// Clears the in-flight record of a completed range (the following
     /// `mark_complete` persists the state immediately).
     async fn clear_in_flight(&self, start: u64, end: u64) {
@@ -788,7 +806,7 @@ pub(crate) async fn download_package_staged_resumable(
 
     let progress_token = CancellationToken::new();
     let progress_task = tokio::spawn(staged_progress_loop(
-        downloaded_bytes.clone(),
+        tracker.clone(),
         total_bytes,
         progress_tx.clone(),
         progress_token.clone(),
@@ -866,7 +884,7 @@ pub(crate) async fn download_package_staged_resumable(
 }
 
 async fn staged_progress_loop(
-    downloaded_bytes: Arc<AtomicU64>,
+    tracker: Arc<PartialTracker>,
     total_bytes: u64,
     progress_tx: UnboundedSender<AppDownloadProgress>,
     cancellation_token: CancellationToken,
@@ -877,7 +895,10 @@ async fn staged_progress_loop(
         tokio::select! {
             _ = cancellation_token.cancelled() => break,
             _ = tokio_time::sleep(std::time::Duration::from_millis(PROGRESS_INTERVAL_MILLIS as u64)) => {
-                let bytes = downloaded_bytes.load(Ordering::Relaxed);
+                // Live tracker state (completed + in-flight committed bytes)
+                // instead of the range-completion counter, so the bar moves
+                // smoothly instead of jumping by whole ranges.
+                let bytes = tracker.progress_bytes().await;
                 let speed = speed_tracker.record(bytes, started_at.elapsed().as_millis());
                 let _ = progress_tx.send(AppDownloadProgress::Transfer(TransferStats {
                     bytes,
@@ -891,7 +912,7 @@ async fn staged_progress_loop(
         }
     }
 
-    let bytes = downloaded_bytes.load(Ordering::Relaxed);
+    let bytes = tracker.progress_bytes().await;
     let speed = speed_tracker.record(bytes, started_at.elapsed().as_millis());
     let _ = progress_tx.send(AppDownloadProgress::Transfer(TransferStats {
         bytes,
