@@ -101,6 +101,20 @@ impl Repo {
         }
     }
 
+    /// Whether `destination_parent/destination_name` has a resumable staged partial.
+    pub(super) async fn has_pending_partial_download(
+        &self,
+        destination_parent: &Path,
+        destination_name: &str,
+    ) -> bool {
+        match self {
+            Self::Ffa(_) => false,
+            Self::NewRepo(repo) => {
+                repo.has_pending_partial_download(destination_parent, destination_name).await
+            }
+        }
+    }
+
     pub(super) async fn download_app(
         &self,
         app_full_name: &str,

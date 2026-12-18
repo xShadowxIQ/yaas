@@ -20,8 +20,12 @@ pub(crate) struct BackupsCatalog {
 
 impl BackupsCatalog {
     pub(crate) fn start(mut settings_stream: WatchStream<Settings>) -> Arc<Self> {
-        let initial_settings = futures::executor::block_on(settings_stream.next())
-            .expect("Settings stream closed on backups catalog init");
+        let Some(initial_settings) = futures::executor::block_on(settings_stream.next()) else {
+            info!("Settings stream closed on backups catalog init; using default backups root");
+            return Arc::new(Self {
+                backups_dir: Arc::new(tokio::sync::RwLock::new(PathBuf::from("backups"))),
+            });
+        };
 
         let handler = Arc::new(Self {
             backups_dir: Arc::new(tokio::sync::RwLock::new(initial_settings.backups_location())),
@@ -35,7 +39,7 @@ impl BackupsCatalog {
                     debug!(dir = %settings.backups_location().display(), "Backups location updated");
                     *handler.backups_dir.write().await = settings.backups_location();
                 }
-                panic!("Settings stream closed");
+                info!("Settings stream closed; stopping backups location watcher");
             });
         }
 
@@ -73,7 +77,8 @@ impl BackupsCatalog {
                             }
                         }
                     } else {
-                        panic!("GetBackupsRequest receiver closed");
+                        info!("GetBackupsRequest receiver closed; stopping backups handler");
+                        break;
                     }
                 }
 
@@ -96,7 +101,8 @@ impl BackupsCatalog {
                             }
                         }
                     } else {
-                        panic!("DeleteBackupRequest receiver closed");
+                        info!("DeleteBackupRequest receiver closed; stopping backups handler");
+                        break;
                     }
                 }
 
@@ -108,7 +114,8 @@ impl BackupsCatalog {
                         GetBackupsDirectoryResponse { path: dir.to_string_lossy().into_owned() }
                             .send_signal_to_dart();
                     } else {
-                        panic!("GetBackupsDirectoryRequest receiver closed");
+                        info!("GetBackupsDirectoryRequest receiver closed; stopping backups handler");
+                        break;
                     }
                 }
             }

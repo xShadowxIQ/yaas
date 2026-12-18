@@ -108,14 +108,15 @@ class DownloadForegroundService : Service() {{
             "START" -> {{
                 acquireWakeLock()
                 val notification = buildNotification(progress, title, text)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {{
-                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-                }} else {{
-                    startForeground(NOTIFICATION_ID, notification)
-                }}
+                goForeground(notification)
             }}
             "UPDATE" -> {{
+                // The service may be (re)started by an UPDATE when the previous
+                // instance was killed; always (re)enter the foreground state so
+                // Android does not stop the service for a background start.
+                acquireWakeLock()
                 val notification = buildNotification(progress, title, text)
+                goForeground(notification)
                 val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 manager.notify(NOTIFICATION_ID, notification)
             }}
@@ -128,6 +129,14 @@ class DownloadForegroundService : Service() {{
             }}
         }}
         return START_NOT_STICKY
+    }}
+
+    private fun goForeground(notification: Notification) {{
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {{
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        }} else {{
+            startForeground(NOTIFICATION_ID, notification)
+        }}
     }}
 
     private fun acquireWakeLock() {{
@@ -220,7 +229,11 @@ class MainActivity : FlutterActivity() {{
                         putExtra("title", title)
                         putExtra("text", text)
                     }}
-                    startService(intent)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                        startForegroundService(intent)
+                    }} else {{
+                        startService(intent)
+                    }}
                     result.success(true)
                 }}
                 "stopDownloadNotification" -> {{

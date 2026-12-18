@@ -179,10 +179,12 @@ impl TaskManager {
             }
         }
 
-        let app_path = download_result.expect("download_result should be Some after loop exit");
         if cancel_requested || token.is_cancelled() {
             return Err(anyhow!("Task cancelled during download"));
         }
+        let Some(app_path) = download_result else {
+            return Err(anyhow!("Download finished without producing an app path"));
+        };
         info!(
             app_path = %app_path,
             download_permits = self.download_semaphore.available_permits() + 1,

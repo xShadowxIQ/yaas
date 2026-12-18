@@ -4,7 +4,7 @@ use anyhow::Result;
 use rinf::{DartSignal, RustSignal};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     downloader::{
@@ -186,8 +186,12 @@ impl DownloaderController {
                         .update_downloader_remote(&settings.rclone_remote_name, &remote)?;
                 }
                 // The session applies settings changed while preparing runtime files.
-                let session =
-                    DownloaderSession::new(repo, cache_dir, controller.settings_handler.clone());
+                let session = DownloaderSession::new(
+                    repo,
+                    cache_dir,
+                    controller.settings_handler.clone(),
+                    controller.manager.resume_candidate_sender(),
+                );
                 controller.manager.set(Some(session)).await;
                 Ok::<_, anyhow::Error>(())
             }
@@ -379,7 +383,7 @@ impl DownloaderController {
                 handler(controller.clone(), req.message).await;
             }
 
-            panic!("{} receiver closed", std::any::type_name::<S>())
+            info!("{} receiver closed; stopping request handler", std::any::type_name::<S>())
         });
     }
 }

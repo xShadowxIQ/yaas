@@ -100,7 +100,9 @@ impl SignalLayer {
                 let logs_path = logs_dir.to_string_lossy().to_string();
                 GetLogsDirectoryResponse { path: logs_path }.send_signal_to_dart();
             }
-            panic!("GetLogsDirectoryRequest receiver closed");
+            tracing::info!(
+                "GetLogsDirectoryRequest receiver closed; stopping logs directory handler"
+            );
         });
     }
 
