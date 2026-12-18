@@ -46,6 +46,8 @@ pub(crate) const STATE_FILE_SUFFIX: &str = "state";
 pub(crate) const PART_FILE_SUFFIX: &str = "part";
 const PROGRESS_INTERVAL_MILLIS: u128 = 500;
 const SPEED_SAMPLE_WINDOW: Duration = Duration::from_secs(4);
+/// How often the in-flight byte offset is written to the state file.
+const IN_FLIGHT_PERSIST_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Persistent partial download of a single YARC container.
 #[derive(Debug, Clone)]
@@ -96,17 +98,33 @@ impl PartialDownload {
 #[derive(Debug, Clone, Default)]
 struct PartialState {
     completed: Vec<(u64, u64)>,
+    /// In-flight ranges: (range_start, range_end, committed_offset).
+    ///
+    /// `committed_offset` counts the bytes of `[range_start, range_end]`
+    /// already written from `range_start`. Persisting it lets a restart
+    /// continue near the previous offset instead of re-downloading the whole
+    /// range. The state file stays backward compatible: completed ranges are
+    /// `start,end`, in-flight ranges are `start,end,offset`.
+    in_flight: Vec<(u64, u64, u64)>,
 }
 
 impl PartialState {
     async fn load(path: &Path, total_bytes: u64) -> Self {
         let mut state = Self {
             completed: Vec::new(),
+            in_flight: Vec::new(),
         };
         let Ok(contents) = fs::read_to_string(path).await else {
             return state;
         };
         for line in contents.lines() {
+            if let Some((start, end, offset)) = parse_in_flight_line(line) {
+                if start > end || end >= total_bytes || offset > end - start + 1 {
+                    continue;
+                }
+                state.in_flight.push((start, end, offset));
+                continue;
+            }
             let Ok((start, end)) = parse_interval(line) else {
                 continue;
             };
@@ -124,9 +142,56 @@ impl PartialState {
         for (start, end) in &self.completed {
             body.push_str(&format!("{start},{end}\n"));
         }
+        for (start, end, offset) in &self.in_flight {
+            body.push_str(&format!("{start},{end},{offset}\n"));
+        }
         let tmp = path.with_extension("tmp");
         fs::write(&tmp, body).await?;
         fs::rename(&tmp, path).await
+    }
+
+    /// Records the bytes committed for an in-flight range (keeps the max).
+    fn note_in_flight(&mut self, start: u64, end: u64, offset: u64) {
+        let max_offset = end - start + 1;
+        let offset = offset.min(max_offset);
+        for entry in &mut self.in_flight {
+            if entry.0 == start && entry.1 == end {
+                entry.2 = entry.2.max(offset);
+                return;
+            }
+        }
+        self.in_flight.push((start, end, offset));
+    }
+
+    /// Drops the in-flight record of a range that just completed.
+    fn clear_in_flight(&mut self, start: u64, end: u64) {
+        self.in_flight
+            .retain(|entry| !(entry.0 == start && entry.1 == end));
+    }
+
+    /// Folds in-flight progress into the completed ranges.
+    ///
+    /// Only the bytes that are actually present in the part file are trusted:
+    /// an in-flight record is folded when the part file is at least
+    /// `start + offset` bytes long. Everything else is dropped, so the range
+    /// is re-downloaded from its start (never skipping bytes).
+    fn merge_in_flight(&mut self, part_len: u64) {
+        let mut folded = Vec::new();
+        for (start, end, offset) in &self.in_flight {
+            if *offset == 0 || start > end {
+                continue;
+            }
+            let committed_end = start + offset - 1;
+            if committed_end > *end {
+                continue;
+            }
+            if part_len >= start + offset {
+                folded.push((*start, committed_end));
+            }
+        }
+        self.completed.extend(folded);
+        self.in_flight.clear();
+        self.complete_range();
     }
 
     fn complete_range(&mut self) {
@@ -187,9 +252,24 @@ fn parse_interval(line: &str) -> std::io::Result<(u64, u64)> {
     Ok((start, end))
 }
 
+/// Parses an in-flight state line: `start,end,offset` (inclusive end, offset
+/// counts the bytes already committed from `start`).
+fn parse_in_flight_line(line: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = line.trim().split(',');
+    let start = parts.next()?.trim().parse::<u64>().ok()?;
+    let end = parts.next()?.trim().parse::<u64>().ok()?;
+    let offset = parts.next()?.trim().parse::<u64>().ok()?;
+    if parts.next().is_some() || start > end || offset > end - start + 1 {
+        return None;
+    }
+    Some((start, end, offset))
+}
+
 struct PartialTracker {
     state: Arc<Mutex<PartialState>>,
     state_path: PathBuf,
+    /// Last time an in-flight progress update wrote the state file.
+    last_in_flight_save: Arc<std::sync::Mutex<std::time::Instant>>,
 }
 
 impl PartialTracker {
@@ -198,6 +278,42 @@ impl PartialTracker {
         // across a network request.
         let state = self.state.lock().await;
         state.missing_within(start, end)
+    }
+
+    /// Records the bytes committed for an in-flight range and persists the
+    /// state at most once per `IN_FLIGHT_PERSIST_INTERVAL`.
+    async fn set_in_flight(&self, start: u64, end: u64, offset: u64) {
+        {
+            let mut state = self.state.lock().await;
+            state.note_in_flight(start, end, offset);
+        }
+        {
+            let mut last = self
+                .last_in_flight_save
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.elapsed() < IN_FLIGHT_PERSIST_INTERVAL {
+                return;
+            }
+            *last = std::time::Instant::now();
+        }
+        let updated = self.state.lock().await.clone();
+        if let Err(error) = updated.save(&self.state_path).await {
+            // Losing the marker only costs re-downloading those bytes; the
+            // partial container itself stays valid.
+            warn!(
+                path = %self.state_path.display(),
+                error = %error,
+                "Failed to persist in-flight download progress"
+            );
+        }
+    }
+
+    /// Clears the in-flight record of a completed range (the following
+    /// `mark_complete` persists the state immediately).
+    async fn clear_in_flight(&self, start: u64, end: u64) {
+        let mut state = self.state.lock().await;
+        state.clear_in_flight(start, end);
     }
 
     async fn mark_complete(&self, start: u64, end: u64, downloaded_bytes: &AtomicU64) -> Result<()> {
@@ -260,6 +376,9 @@ async fn download_intervals(
                 offset,
                 end,
                 total_bytes,
+                tracker,
+                start,
+                end,
                 progress_tx,
                 cancellation_token,
             )
@@ -268,6 +387,7 @@ async fn download_intervals(
                 Ok(written) => {
                     offset += written;
                     if offset > end {
+                        tracker.clear_in_flight(start, end).await;
                         tracker.mark_complete(start, end, &downloaded_bytes).await?;
                         break;
                     }
@@ -362,6 +482,9 @@ async fn download_interval(
     start: u64,
     end: u64,
     total_bytes: u64,
+    tracker: &PartialTracker,
+    interval_start: u64,
+    interval_end: u64,
     progress_tx: &UnboundedSender<AppDownloadProgress>,
     cancellation_token: &CancellationToken,
 ) -> Result<u64, DownloadError> {
@@ -422,6 +545,10 @@ async fn download_interval(
         file.write_all(&chunk)
             .await
             .map_err(|error| DownloadError::permanent(error))?;
+        // Persist how much of the range is already on disk (throttled), so a
+        // restart continues near this offset instead of re-downloading it.
+        let committed = (start + written).saturating_sub(interval_start);
+        tracker.set_in_flight(interval_start, interval_end, committed).await;
     }
     // A short body means the connection dropped mid-transfer: retry the range
     // from the last committed offset instead of failing the download.
@@ -560,6 +687,10 @@ pub(crate) async fn download_package_staged_resumable(
         .await
         .map(|meta| meta.len())
         .unwrap_or(0);
+    // Fold the bytes that were already written for a range that never
+    // completed into the completed ranges, so the restart continues near the
+    // previous offset instead of re-downloading that range from its start.
+    state.merge_in_flight(part_len);
     let highest_completed = state
         .completed
         .last()
@@ -607,6 +738,7 @@ pub(crate) async fn download_package_staged_resumable(
     let tracker = Arc::new(PartialTracker {
         state: Arc::new(Mutex::new(state)),
         state_path: partial.state_path(),
+        last_in_flight_save: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
     });
 
     let progress_token = CancellationToken::new();
@@ -732,6 +864,7 @@ mod tests {
     fn missing_within_splits_gaps() {
         let state = PartialState {
             completed: vec![(0, 99), (250, 399)],
+            in_flight: Vec::new(),
         };
         assert_eq!(
             state.missing_within(0, 999),
@@ -743,6 +876,7 @@ mod tests {
     fn complete_range_merges_touching_intervals() {
         let mut state = PartialState {
             completed: vec![(0, 99), (100, 199), (300, 350)],
+            in_flight: Vec::new(),
         };
         state.complete_range();
         assert_eq!(state.completed, vec![(0, 199), (300, 350)]);
@@ -753,8 +887,43 @@ mod tests {
     fn missing_within_handles_full_coverage() {
         let state = PartialState {
             completed: vec![(0, 999)],
+            in_flight: Vec::new(),
         };
         assert!(state.missing_within(0, 999).is_empty());
+    }
+
+    #[test]
+    fn in_flight_progress_is_folded_when_the_bytes_are_on_disk() {
+        let mut state = PartialState {
+            completed: vec![(0, 99)],
+            in_flight: Vec::new(),
+        };
+        state.note_in_flight(100, 199, 50);
+        // The part file holds 150 bytes, so 50 bytes of the range are on disk.
+        state.merge_in_flight(150);
+        assert_eq!(state.completed, vec![(0, 149)]);
+        assert!(state.in_flight.is_empty());
+    }
+
+    #[test]
+    fn in_flight_progress_is_dropped_when_the_part_file_is_short() {
+        let mut state = PartialState {
+            completed: Vec::new(),
+            in_flight: vec![(100, 199, 50)],
+        };
+        state.merge_in_flight(120);
+        assert!(state.completed.is_empty());
+        assert!(state.in_flight.is_empty());
+    }
+
+    #[test]
+    fn in_flight_state_lines_round_trip() {
+        assert_eq!(parse_in_flight_line("100,199,50"), Some((100, 199, 50)));
+        // A two-field line is a completed range, not an in-flight record.
+        assert_eq!(parse_in_flight_line("100,199"), None);
+        // The offset may not exceed the range length.
+        assert_eq!(parse_in_flight_line("100,199,101"), None);
+        assert_eq!(parse_in_flight_line("100,199,50,7"), None);
     }
 
     #[test]

@@ -86,7 +86,7 @@ pub(crate) fn host_disconnect_command(addr: &str) -> String {
 /// exposes `host:` commands that both the adb server and a future in-process
 /// transport can answer; device-level operations (install/push/shell) stay on
 /// `AdbDevice` for now.
-pub(crate) trait AdbTransport {
+pub(crate) trait AdbTransport: Sync {
     /// Sends a raw host command to the adb server and returns its textual
     /// response.
     fn host_command(&self, command: &str) -> impl std::future::Future<Output = Result<String>> + Send;

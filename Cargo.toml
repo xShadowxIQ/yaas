@@ -4,7 +4,7 @@
 # various Rust configurations.
 
 [workspace]
-members = ["./native/*"]
+members = ["./native/hub", "./native/yarc", "./native/magic_cast"]
 resolver = "2"
 
 [profile.release]
