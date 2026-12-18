@@ -440,10 +440,10 @@ class _DownloadTile extends StatelessWidget {
             child: ConstrainedBox(
               constraints: const BoxConstraints(minHeight: 64),
               child: showColumns
-                  ? _wideRow(context, l10n, theme, metadataStyle, dateText,
-                      sizeText)
-                  : _narrowColumn(context, l10n, theme, metadataStyle, dateText,
-                      sizeText),
+                  ? _wideRow(context, l10n, theme, metadataStyle, metadata,
+                      textScale, dateText, sizeText)
+                  : _narrowColumn(context, l10n, theme, metadataStyle, metadata,
+                      dateText, sizeText),
             ),
           );
         },
@@ -457,6 +457,8 @@ class _DownloadTile extends StatelessWidget {
     AppLocalizations l10n,
     ThemeData theme,
     TextStyle? metadataStyle,
+    String metadata,
+    double textScale,
     Widget dateText,
     Widget sizeText,
   ) {
@@ -523,6 +525,7 @@ class _DownloadTile extends StatelessWidget {
     AppLocalizations l10n,
     ThemeData theme,
     TextStyle? metadataStyle,
+    String metadata,
     Widget dateText,
     Widget sizeText,
   ) {
