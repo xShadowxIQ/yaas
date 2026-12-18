@@ -439,70 +439,11 @@ class _DownloadTile extends StatelessWidget {
             padding: _cardPadding,
             child: ConstrainedBox(
               constraints: const BoxConstraints(minHeight: 64),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Tooltip(
-                          message: entry.name,
-                          child: Text(
-                            entry.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleMedium,
-                          ),
-                        ),
-                        if (metadata.isNotEmpty)
-                          Tooltip(
-                            message: metadata,
-                            child: Text(
-                              metadata,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: metadataStyle,
-                            ),
-                          ),
-                        if (!showColumns)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 4),
-                            child: Wrap(
-                              spacing: 16,
-                              runSpacing: 4,
-                              children: [dateText, sizeText],
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 24),
-                  if (showColumns) ...[
-                    SizedBox(width: 140 * textScale, child: dateText),
-                    const SizedBox(width: 16),
-                    SizedBox(width: 88 * textScale, child: sizeText),
-                    const SizedBox(width: 24),
-                  ],
-                  SizedBox(
-                    width: 160 * textScale,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        _InstalledDownloadBadge(entry: entry),
-                        _DownloadedNewerBadge(
-                          entry: entry,
-                          newestDownloadedForPackage:
-                              newestDownloadedForPackage,
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 16),
-                  _buildActions(context, l10n),
-                ],
-              ),
+              child: showColumns
+                  ? _wideRow(context, l10n, theme, metadataStyle, dateText,
+                      sizeText)
+                  : _narrowColumn(context, l10n, theme, metadataStyle, dateText,
+                      sizeText),
             ),
           );
         },
@@ -510,24 +451,174 @@ class _DownloadTile extends StatelessWidget {
     );
   }
 
-  Widget _buildActions(BuildContext context, AppLocalizations l10n) {
+  /// Wide (desktop) layout: fixed date/size columns and a fixed badge column.
+  Widget _wideRow(
+    BuildContext context,
+    AppLocalizations l10n,
+    ThemeData theme,
+    TextStyle? metadataStyle,
+    Widget dateText,
+    Widget sizeText,
+  ) {
+    return Row(
+      children: [
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Tooltip(
+                message: entry.name,
+                child: Text(
+                  entry.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleMedium,
+                ),
+              ),
+              if (metadata.isNotEmpty)
+                Tooltip(
+                  message: metadata,
+                  child: Text(
+                    metadata,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: metadataStyle,
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 24),
+        SizedBox(width: 140 * textScale, child: dateText),
+        const SizedBox(width: 16),
+        SizedBox(width: 88 * textScale, child: sizeText),
+        const SizedBox(width: 24),
+        SizedBox(
+          width: 160 * textScale,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              _InstalledDownloadBadge(entry: entry),
+              _DownloadedNewerBadge(
+                entry: entry,
+                newestDownloadedForPackage: newestDownloadedForPackage,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 16),
+        _buildActions(context, l10n),
+      ],
+    );
+  }
+
+  /// Narrow (phone) layout. Everything is wrapped or expanded so nothing can
+  /// overflow: the fixed-width date/size/badge columns of the wide layout are
+  /// what squeezed the text column to zero width on phones (one character per
+  /// line) and clipped the Install button off the right edge.
+  Widget _narrowColumn(
+    BuildContext context,
+    AppLocalizations l10n,
+    ThemeData theme,
+    TextStyle? metadataStyle,
+    Widget dateText,
+    Widget sizeText,
+  ) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Expanded(
+              child: Tooltip(
+                message: entry.name,
+                child: Text(
+                  entry.name,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleMedium,
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            _buildActions(context, l10n, compact: true),
+          ],
+        ),
+        if (metadata.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Tooltip(
+              message: metadata,
+              child: Text(
+                metadata,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: metadataStyle,
+              ),
+            ),
+          ),
+        Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Wrap(
+            spacing: 12,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              dateText,
+              sizeText,
+              _InstalledDownloadBadge(entry: entry),
+              _DownloadedNewerBadge(
+                entry: entry,
+                newestDownloadedForPackage: newestDownloadedForPackage,
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildActions(
+    BuildContext context,
+    AppLocalizations l10n, {
+    bool compact = false,
+  }) {
+    final density = compact ? VisualDensity.compact : null;
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         IconButton(
           tooltip: l10n.delete,
           icon: const Icon(Icons.delete_outline),
+          visualDensity: density,
           onPressed: onDelete,
         ),
-        const SizedBox(width: 8),
+        SizedBox(width: compact ? 0 : 8),
         IconButton(
           tooltip: l10n.openFolderTooltip,
           icon: const Icon(Icons.folder_open),
+          visualDensity: density,
           onPressed: onOpenFolder,
         ),
-        const SizedBox(width: 8),
+        SizedBox(width: compact ? 0 : 8),
         Consumer<DeviceState>(
           builder: (context, deviceState, _) {
+            if (compact) {
+              // Icon-only install on phones: the labeled pill is ~130dp wide
+              // and, combined with the icon buttons, overflowed the screen.
+              return IconButton.filledTonal(
+                tooltip: deviceState.isConnected
+                    ? l10n.install
+                    : l10n.connectDeviceToInstall,
+                icon: const Icon(Icons.install_mobile),
+                visualDensity: VisualDensity.compact,
+                onPressed: deviceState.isConnected ? onInstall : null,
+              );
+            }
             if (!deviceState.isConnected) {
               return Tooltip(
                 message: l10n.connectDeviceToInstall,

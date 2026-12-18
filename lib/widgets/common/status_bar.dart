@@ -197,9 +197,10 @@ class StatusBar extends StatelessWidget {
     final hasRecentTasks = recentTasks.isNotEmpty;
     final failedCount = taskState.failedTaskCount;
     // When exactly one task is running, show its live status message (e.g.
-    // "Downloading (45.2%) - 3.1 MB/s") instead of a bare task count.
+    // "Downloading (45.2%) - 3.1 MB/s") instead of a bare task count. The
+    // transfer detail after " - " is dropped to fit the narrow bar.
     final singleActiveMessage = activeTasks.length == 1
-        ? activeTasks.first.message
+        ? activeTasks.first.message.split(' - ').first
         : '';
 
     return Material(
