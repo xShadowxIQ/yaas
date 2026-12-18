@@ -856,11 +856,54 @@ fn create_temp_dir(destination_parent: &Path, app_full_name: &str) -> Result<Tem
 
 async fn replace_directory(temp_dir: &Path, destination_dir: &Path) -> Result<()> {
     if destination_dir.exists() {
-        remove_existing_path(destination_dir).await?;
+        // Move the old tree aside in one rename instead of deleting it in place
+        // first. On Android shared storage, remove_dir_all can fail with
+        // EBUSY/EPERM when an APK from the old tree is still open in the system
+        // package installer; that aborted the swap *after* a successful
+        // download+extract, so the task restarted the whole transfer.
+        let parent = destination_dir.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = destination_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("download");
+        let aside = parent.join(format!(".{file_name}.old-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&aside).await;
+        match fs::rename(destination_dir, &aside).await {
+            Ok(()) => {
+                if let Err(error) = fs::rename(temp_dir, destination_dir).await {
+                    let _ = fs::rename(&aside, destination_dir).await;
+                    return Err(error).with_context(|| {
+                        format!(
+                            "Failed to replace {} with {}",
+                            destination_dir.display(),
+                            temp_dir.display()
+                        )
+                    });
+                }
+                // Old handles (open APK installer) may delay deletion; the new
+                // tree is already in place, so this is best-effort.
+                if let Err(error) = fs::remove_dir_all(&aside).await {
+                    warn!(
+                        path = %aside.display(),
+                        error = %error,
+                        "Could not delete replaced download tree; it can be removed manually"
+                    );
+                }
+                return Ok(());
+            }
+            Err(_) => {
+                // Rename-aside unavailable (cross-filesystem): delete + rename.
+                remove_existing_path(destination_dir).await?;
+            }
+        }
     }
 
     fs::rename(temp_dir, destination_dir).await.with_context(|| {
-        format!("Failed to replace {} with {}", destination_dir.display(), temp_dir.display())
+        format!(
+            "Failed to replace {} with {}",
+            destination_dir.display(),
+            temp_dir.display()
+        )
     })?;
     Ok(())
 }

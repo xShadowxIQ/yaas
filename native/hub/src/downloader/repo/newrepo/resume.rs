@@ -37,8 +37,11 @@ use super::{
 const RETRY_INITIAL_DELAY: Duration = Duration::from_secs(2);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 /// Cap on transient-failure retries. Unbounded retries made any persistent
-/// failure (dead host, blocked CDN) look like a download stuck at 0%.
-const STAGED_MAX_ATTEMPTS: u32 = 8;
+/// failure (dead host, blocked CDN) look like a download stuck at 0%. The
+/// per-attempt timeouts (10s connect / 30s headers / 30s read-idle) mean a dead
+/// connection errors into this loop instead of hanging, so a high cap is safe:
+/// it gives roughly half an hour of network loss before the task fails.
+const STAGED_MAX_ATTEMPTS: u32 = 40;
 pub(crate) const STATE_FILE_SUFFIX: &str = "state";
 pub(crate) const PART_FILE_SUFFIX: &str = "part";
 const PROGRESS_INTERVAL_MILLIS: u128 = 500;

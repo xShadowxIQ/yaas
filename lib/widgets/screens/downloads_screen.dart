@@ -40,6 +40,51 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
   bool _initialized = false;
   final _scrollController = ScrollController();
   double _lastScrollOffset = 0.0;
+  List<String> _foundApks = const [];
+  bool _scanningApks = false;
+
+  /// Recursively finds installable APKs under the downloaded release folders.
+  ///
+  /// On Android the downloads tree lives in app-specific external storage which
+  /// the system Files app cannot browse, so without this scan a successfully
+  /// downloaded game can be impossible for the user to locate and install.
+  Future<void> _scanForApks(List<DownloadEntry> entries) async {
+    if (_scanningApks) return;
+    setState(() => _scanningApks = true);
+    final found = <String>{};
+    try {
+      final roots = <String>{};
+      for (final e in entries) {
+        final p = e.path;
+        if (p.isEmpty) continue;
+        roots.add(p);
+        final parent = File(p).parent.path;
+        if (parent.isNotEmpty && parent != p) roots.add(parent);
+      }
+      for (final root in roots) {
+        final dir = Directory(root);
+        if (!dir.existsSync()) continue;
+        try {
+          await for (final entity
+              in dir.list(recursive: true, followLinks: false)) {
+            if (entity is File &&
+                entity.path.toLowerCase().endsWith('.apk')) {
+              found.add(entity.path);
+            }
+          }
+        } catch (_) {
+          // A single unreadable subfolder must not hide the APKs found elsewhere.
+        }
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _foundApks = found.toList()..sort();
+          _scanningApks = false;
+        });
+      }
+    }
+  }
 
   @override
   void initState() {
@@ -100,6 +145,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
         }
         _latestDownloadedByPackage = latest;
       });
+      _scanForApks(msg.entries);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!_scrollController.hasClients) return;
         final max = _scrollController.position.maxScrollExtent;
@@ -111,6 +157,74 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
 
   Future<void> _refresh() async {
     await _loadDownloads();
+  }
+
+  /// Card listing every installable APK found under the downloads tree, so a
+  /// game whose release folder is hard to browse (Android/data restrictions)
+  /// can still be located and sideloaded from inside the app.
+  Widget _buildFoundApksCard(AppLocalizations l10n) {
+    final theme = Theme.of(context);
+    final sep = Platform.pathSeparator;
+    return Card(
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.android, size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'APK files found (${_foundApks.length})',
+                    style: theme.textTheme.titleSmall,
+                  ),
+                ),
+                if (_scanningApks)
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Install a downloaded game directly:',
+              style: theme.textTheme.bodySmall,
+            ),
+            const SizedBox(height: 4),
+            ..._foundApks.map((apk) {
+              final parts = apk.split(sep);
+              final name = parts.isEmpty ? apk : parts.last;
+              final folder = parts.length >= 2 ? parts[parts.length - 2] : '';
+              return ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.install_mobile),
+                title: Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(
+                  folder,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: FilledButton.icon(
+                  icon: const Icon(Icons.download, size: 18),
+                  label: Text(l10n.install),
+                  onPressed: () => SideloadUtils.installApp(apk, false),
+                ),
+              );
+            }),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _installEntry(DownloadEntry entry) async {
@@ -245,18 +359,30 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
               ? Center(child: Text(_error!))
               : _entries.isEmpty
                   ? Center(child: Text(l10n.noDownloadsFound))
-                  : ListView.builder(
-                      controller: _scrollController,
-                      padding: _listPadding,
-                      itemCount: entries.length,
-                      itemBuilder: (context, index) => _DownloadTile(
-                        entry: entries[index],
-                        newestDownloadedForPackage: _latestDownloadedByPackage[
-                            entries[index].packageName ?? ''],
-                        onInstall: () => _installEntry(entries[index]),
-                        onOpenFolder: () => _openFolder(entries[index].path),
-                        onDelete: () => _confirmAndDelete(entries[index]),
-                      ),
+                  : Column(
+                      children: [
+                        if (_foundApks.isNotEmpty)
+                          _buildFoundApksCard(l10n),
+                        Expanded(
+                          child: ListView.builder(
+                            controller: _scrollController,
+                            padding: _listPadding,
+                            itemCount: entries.length,
+                            itemBuilder: (context, index) => _DownloadTile(
+                              entry: entries[index],
+                              newestDownloadedForPackage:
+                                  _latestDownloadedByPackage[
+                                      entries[index].packageName ?? ''],
+                              onInstall: () =>
+                                  _installEntry(entries[index]),
+                              onOpenFolder: () =>
+                                  _openFolder(entries[index].path),
+                              onDelete: () =>
+                                  _confirmAndDelete(entries[index]),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
     );
   }
@@ -270,6 +396,10 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
       } else if (Platform.isWindows) {
         await Process.run('explorer', [folderPath]);
       } else {
+        // Android 13+ blocks system file managers from browsing
+        // Android/data/<pkg>. Copy the path and surface the in-app APK list,
+        // which is the supported way to locate and install downloaded games.
+        _scanForApks(_entries);
         if (mounted) {
           final l10n = AppLocalizations.of(context);
           SideloadUtils.showInfoToast(
