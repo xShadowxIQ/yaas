@@ -246,6 +246,12 @@ async fn download_intervals(
         let mut offset = start;
         let mut delay = super::RETRY_INITIAL_DELAY;
         let mut attempts = 0_u32;
+        // A black-holed initial connection/CDN must fail loudly instead of
+        // retrying at 0% for ~30 min. Scoped to this range worker's initial
+        // no-byte phase; once bytes flow, the normal resumable retries apply.
+        const INITIAL_CONNECT_BUDGET: Duration = Duration::from_secs(60);
+        let connect_started = std::time::Instant::now();
+        let mut last_error = String::new();
         loop {
             match download_interval(
                 &client,
@@ -271,6 +277,7 @@ async fn download_intervals(
                     if cancellation_token.is_cancelled() {
                         bail!("Operation cancelled");
                     }
+                    last_error = format!("{error:#}");
                     attempts += 1;
                     if attempts >= STAGED_MAX_ATTEMPTS {
                         error!(
@@ -288,6 +295,20 @@ async fn download_intervals(
                             )
                         });
                     }
+                    // Black-holed initial connect: no bytes for this range's
+                    // first interval after the budget -> fail loudly with the
+                    // host + last error instead of retrying silently at 0%.
+                    if offset == start
+                        && start == range.start
+                        && connect_started.elapsed() > INITIAL_CONNECT_BUDGET
+                    {
+                        let msg = format!(
+                            "Initial connect failed: no bytes after {}s (last error: {last_error})",
+                            INITIAL_CONNECT_BUDGET.as_secs()
+                        );
+                        send_status(progress_tx, msg.clone());
+                        bail!("Initial connect to {url} failed: {msg}");
+                    }
                     warn!(
                         range_index = range.index,
                         start,
@@ -299,7 +320,9 @@ async fn download_intervals(
                     );
                     send_status(
                         progress_tx,
-                        "Waiting for network (resuming download)",
+                        format!(
+                            "Waiting for network (resuming download, attempt {attempts}/{STAGED_MAX_ATTEMPTS}, last error: {last_error})"
+                        ),
                     );
                     tokio::select! {
                         _ = cancellation_token.cancelled() => bail!("Operation cancelled"),
