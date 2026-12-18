@@ -277,6 +277,9 @@ class StatusBar extends StatelessWidget {
     return Consumer2<DeviceState, AdbStateProvider>(
       builder: (context, deviceState, adbState, _) {
         final l10n = AppLocalizations.of(context);
+        final hideDesktopDeviceCluster =
+            Theme.of(context).platform == TargetPlatform.android &&
+                MediaQuery.sizeOf(context).width < 600;
         return Container(
           height: 24,
           padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -295,16 +298,20 @@ class StatusBar extends StatelessWidget {
           ),
           child: Row(
             children: [
-              // Left side
-              _buildConnectionStatus(context, adbState, l10n),
-              if (deviceState.isConnected) ...[
-                _buildDeviceInfo(context, deviceState, l10n),
-                _buildBatteryStatus(context, deviceState, l10n),
-                _buildStorageStatus(context, deviceState, l10n),
-                _buildRefreshButton(l10n),
-              ] else ...[
-                const SizedBox(width: 8),
-                Text(l10n.noDeviceConnected),
+              // Left side: desktop ADB/device cluster. Meaningless on the
+              // Android phone itself (no local adb server -> red "No device"),
+              // so hide on narrow Android; the task-status pill stays.
+              if (!hideDesktopDeviceCluster) ...[
+                _buildConnectionStatus(context, adbState, l10n),
+                if (deviceState.isConnected) ...[
+                  _buildDeviceInfo(context, deviceState, l10n),
+                  _buildBatteryStatus(context, deviceState, l10n),
+                  _buildStorageStatus(context, deviceState, l10n),
+                  _buildRefreshButton(l10n),
+                ] else ...[
+                  const SizedBox(width: 8),
+                  Text(l10n.noDeviceConnected),
+                ],
               ],
               // Right side
               const Spacer(),
