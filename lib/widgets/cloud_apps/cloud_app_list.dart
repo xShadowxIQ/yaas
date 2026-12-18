@@ -124,141 +124,289 @@ class CloudAppListItem extends StatelessWidget {
       margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
       child: SizedBox(
         child: ContextMenuRegion(
-          menuItems: (ctx) => [
-            PopupMenuItem(
-              value: () => copyToClipboard(
-                ctx,
-                cachedApp.app.fullName,
-                description: cachedApp.app.fullName,
-              ),
-              child: Text(l10n.copyFullName),
-            ),
-            PopupMenuItem(
-              value: () => copyToClipboard(
-                ctx,
-                cachedApp.app.packageName,
-                description: cachedApp.app.packageName,
-              ),
-              child: Text(l10n.copyPackageName),
-            ),
-          ],
+          menuItems: (ctx) => _menuItems(ctx, l10n),
           onPrimaryTap:
               showCheckbox ? () => onSelectionChanged(!isSelected) : null,
-          child: ListTile(
-            // minVerticalPadding: 0,
-            leading: showCheckbox
-                ? Checkbox(
-                    value: isSelected,
-                    onChanged: (value) => onSelectionChanged(value ?? false),
-                  )
-                : null,
-            title: Text(
-              cachedApp.app.fullName,
-              softWrap: false,
-              overflow: TextOverflow.ellipsis,
-            ),
-            subtitle: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  cachedApp.app.packageName,
-                  style: textTheme.bodyMedium?.copyWith(
-                    color: textTheme.bodyMedium?.color?.withValues(alpha: 0.6),
-                  ),
-                ),
-                Text(
-                  l10n.sizeAndDate(
-                    cachedApp.formattedSize,
-                    cachedApp.formattedDate,
-                  ),
-                  style: textTheme.bodySmall?.copyWith(
-                    color: textTheme.bodySmall?.color?.withValues(alpha: 0.6),
-                  ),
-                ),
-              ],
-            ),
-            contentPadding: CloudAppList.cardPadding,
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // This stinks, but idk how to align everything properly without reworking the whole layout
-                Stack(
-                  alignment: Alignment.centerRight,
-                  children: [
-                    _InstalledStatusBadge(app: cachedApp.app),
-                    Container(
-                      transform: Matrix4.translationValues(0.0, 12.0, 0.0),
-                      child: Align(
-                        alignment: Alignment.bottomRight,
-                        child: _PopularityIndicator(app: cachedApp.app),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(width: 8),
-                Consumer<SettingsState>(
-                  builder: (context, settings, _) {
-                    final original = cachedApp.app.truePackageName;
-                    final fav = settings.isFavorite(original);
-                    return IconButton(
-                      icon: Icon(
-                        fav ? Icons.star_rounded : Icons.star_outline_rounded,
-                        color:
-                            fav ? Theme.of(context).colorScheme.tertiary : null,
-                      ),
-                      tooltip:
-                          fav ? l10n.removeFromFavorites : l10n.addToFavorites,
-                      onPressed: () =>
-                          settings.toggleFavorite(original, value: !fav),
-                    );
-                  },
-                ),
-                const SizedBox(width: 8),
-                IconButton(
-                  icon: const Icon(Icons.info_outline),
-                  tooltip: l10n.appDetails,
-                  onPressed: () {
-                    showDialog(
-                      context: context,
-                      builder: (context) => CloudAppDetailsDialog(
-                        cachedApp: cachedApp,
-                        onDownload: onDownload,
-                        onInstall: _handleInstall,
-                      ),
-                    );
-                  },
-                ),
-                const SizedBox(width: 8),
-                IconButton(
-                  icon: const Icon(Icons.download),
-                  tooltip: l10n.downloadToComputer,
-                  onPressed: () {
-                    onDownload(
-                        cachedApp.app.fullName, cachedApp.app.truePackageName);
-                  },
-                ),
-                const SizedBox(width: 8),
-                Consumer<DeviceState>(
-                  builder: (context, deviceState, _) {
-                    return Tooltip(
-                      message: deviceState.isConnected
-                          ? l10n.downloadAndInstall
-                          : l10n.downloadAndInstallNotConnected,
-                      child: OutlinedButton.icon(
-                        icon: const Icon(Icons.install_mobile),
-                        label: Text(l10n.install),
-                        onPressed: deviceState.isConnected
-                            ? () => _handleInstall(context)
-                            : null,
-                      ),
-                    );
-                  },
-                ),
-              ],
-            ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final textScale =
+                  MediaQuery.textScalerOf(context).scale(14) / 14;
+              final wide = constraints.maxWidth >= 1000 * textScale;
+              return wide
+                  ? _wideListTile(context, l10n, textTheme)
+                  : _phoneItem(context, l10n, textTheme);
+            },
           ),
         ),
+      ),
+    );
+  }
+
+  List<PopupMenuEntry<VoidCallback>> _menuItems(
+    BuildContext ctx,
+    AppLocalizations l10n,
+  ) {
+    return [
+      PopupMenuItem(
+        value: () => copyToClipboard(
+          ctx,
+          cachedApp.app.fullName,
+          description: cachedApp.app.fullName,
+        ),
+        child: Text(l10n.copyFullName),
+      ),
+      PopupMenuItem(
+        value: () => copyToClipboard(
+          ctx,
+          cachedApp.app.packageName,
+          description: cachedApp.app.packageName,
+        ),
+        child: Text(l10n.copyPackageName),
+      ),
+      // On phones the details/download actions lose their icon buttons to the
+      // long-press menu, so the app name gets the card width back.
+      PopupMenuItem(
+        value: () => showDialog(
+          context: ctx,
+          builder: (context) => CloudAppDetailsDialog(
+            cachedApp: cachedApp,
+            onDownload: onDownload,
+            onInstall: _handleInstall,
+          ),
+        ),
+        child: Text(l10n.appDetails),
+      ),
+      PopupMenuItem(
+        value: () =>
+            onDownload(cachedApp.app.fullName, cachedApp.app.truePackageName),
+        child: Text(l10n.downloadToComputer),
+      ),
+    ];
+  }
+
+  /// Desktop layout: a ListTile with every action visible in the trailing row.
+  Widget _wideListTile(
+    BuildContext context,
+    AppLocalizations l10n,
+    TextTheme textTheme,
+  ) {
+    return ListTile(
+      leading: showCheckbox
+          ? Checkbox(
+              value: isSelected,
+              onChanged: (value) => onSelectionChanged(value ?? false),
+            )
+          : null,
+      title: Text(
+        cachedApp.app.fullName,
+        softWrap: false,
+        overflow: TextOverflow.ellipsis,
+      ),
+      subtitle: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            cachedApp.app.packageName,
+            style: textTheme.bodyMedium?.copyWith(
+              color: textTheme.bodyMedium?.color?.withValues(alpha: 0.6),
+            ),
+          ),
+          Text(
+            l10n.sizeAndDate(
+              cachedApp.formattedSize,
+              cachedApp.formattedDate,
+            ),
+            style: textTheme.bodySmall?.copyWith(
+              color: textTheme.bodySmall?.color?.withValues(alpha: 0.6),
+            ),
+          ),
+        ],
+      ),
+      contentPadding: CloudAppList.cardPadding,
+      trailing: _wideTrailing(context, l10n),
+    );
+  }
+
+  Widget _wideTrailing(BuildContext context, AppLocalizations l10n) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // This stinks, but idk how to align everything properly without reworking the whole layout
+        Stack(
+          alignment: Alignment.centerRight,
+          children: [
+            _InstalledStatusBadge(app: cachedApp.app),
+            Container(
+              transform: Matrix4.translationValues(0.0, 12.0, 0.0),
+              child: Align(
+                alignment: Alignment.bottomRight,
+                child: _PopularityIndicator(app: cachedApp.app),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(width: 8),
+        _favoriteButton(context, l10n),
+        const SizedBox(width: 8),
+        IconButton(
+          icon: const Icon(Icons.info_outline),
+          tooltip: l10n.appDetails,
+          onPressed: () {
+            showDialog(
+              context: context,
+              builder: (context) => CloudAppDetailsDialog(
+                cachedApp: cachedApp,
+                onDownload: onDownload,
+                onInstall: _handleInstall,
+              ),
+            );
+          },
+        ),
+        const SizedBox(width: 8),
+        IconButton(
+          icon: const Icon(Icons.download),
+          tooltip: l10n.downloadToComputer,
+          onPressed: () {
+            onDownload(
+                cachedApp.app.fullName, cachedApp.app.truePackageName);
+          },
+        ),
+        const SizedBox(width: 8),
+        Consumer<DeviceState>(
+          builder: (context, deviceState, _) {
+            return Tooltip(
+              message: deviceState.isConnected
+                  ? l10n.downloadAndInstall
+                  : l10n.downloadAndInstallNotConnected,
+              child: OutlinedButton.icon(
+                icon: const Icon(Icons.install_mobile),
+                label: Text(l10n.install),
+                onPressed: deviceState.isConnected
+                    ? () => _handleInstall(context)
+                    : null,
+              ),
+            );
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _favoriteButton(BuildContext context, AppLocalizations l10n,
+      {VisualDensity? density}) {
+    return Consumer<SettingsState>(
+      builder: (context, settings, _) {
+        final original = cachedApp.app.truePackageName;
+        final fav = settings.isFavorite(original);
+        return IconButton(
+          visualDensity: density,
+          icon: Icon(
+            fav ? Icons.star_rounded : Icons.star_outline_rounded,
+            color: fav ? Theme.of(context).colorScheme.tertiary : null,
+          ),
+          tooltip: fav ? l10n.removeFromFavorites : l10n.addToFavorites,
+          onPressed: () => settings.toggleFavorite(original, value: !fav),
+        );
+      },
+    );
+  }
+
+  /// Phone layout. The desktop trailing row (badge + 3 icon buttons + a
+  /// labeled button) is ~360dp on its own and squeezed the title/subtitle to
+  /// zero width, wrapping the package name one character per line. Here every
+  /// text gets full card width and the actions are compact icons.
+  Widget _phoneItem(
+    BuildContext context,
+    AppLocalizations l10n,
+    TextTheme textTheme,
+  ) {
+    return Padding(
+      padding: CloudAppList.cardPadding,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              if (showCheckbox)
+                Checkbox(
+                  value: isSelected,
+                  onChanged: (value) => onSelectionChanged(value ?? false),
+                ),
+              Expanded(
+                child: Tooltip(
+                  message: cachedApp.app.fullName,
+                  child: Text(
+                    cachedApp.app.fullName,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.titleMedium,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              _favoriteButton(context, l10n, density: VisualDensity.compact),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.info_outline),
+                tooltip: l10n.appDetails,
+                onPressed: () {
+                  showDialog(
+                    context: context,
+                    builder: (context) => CloudAppDetailsDialog(
+                      cachedApp: cachedApp,
+                      onDownload: onDownload,
+                      onInstall: _handleInstall,
+                    ),
+                  );
+                },
+              ),
+              Consumer<DeviceState>(
+                builder: (context, deviceState, _) {
+                  return IconButton.filledTonal(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: deviceState.isConnected
+                        ? l10n.downloadAndInstall
+                        : l10n.downloadAndInstallNotConnected,
+                    icon: const Icon(Icons.install_mobile),
+                    onPressed: deviceState.isConnected
+                        ? () => _handleInstall(context)
+                        : null,
+                  );
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 2),
+          Text(
+            cachedApp.app.packageName,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: textTheme.bodyMedium?.copyWith(
+              color: textTheme.bodyMedium?.color?.withValues(alpha: 0.6),
+            ),
+          ),
+          const SizedBox(height: 2),
+          Wrap(
+            spacing: 12,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                l10n.sizeAndDate(
+                  cachedApp.formattedSize,
+                  cachedApp.formattedDate,
+                ),
+                style: textTheme.bodySmall?.copyWith(
+                  color: textTheme.bodySmall?.color?.withValues(alpha: 0.6),
+                ),
+              ),
+              _InstalledStatusBadge(app: cachedApp.app),
+              _PopularityIndicator(app: cachedApp.app),
+            ],
+          ),
+        ],
       ),
     );
   }
