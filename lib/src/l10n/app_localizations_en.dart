@@ -798,6 +798,22 @@ class AppLocalizationsEn extends AppLocalizations {
   String get deviceDisableWirelessAdb => 'Disable ADB over Wi-Fi';
 
   @override
+  String get connectHeadsetTitle => 'Connect headset';
+
+  @override
+  String get connectHeadsetHint => 'Wireless debugging IP (e.g. 192.168.1.50)';
+
+  @override
+  String get connectHeadsetAction => 'Connect';
+
+  @override
+  String get installToHeadset => 'Install to headset';
+
+  @override
+  String get installToHeadsetNoPathHint =>
+      'No downloaded APK or sideload folder found';
+
+  @override
   String get deviceStorageConnection => 'Storage connection';
 
   @override

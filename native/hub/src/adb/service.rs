@@ -32,6 +32,7 @@ use super::{
         parse_logcat_line,
     },
 };
+use super::transport::{AdbTransport, adb_target};
 use crate::{
     adb::device::{BackupOptions, ReinstallPolicy, SideloadProgress},
     models::{
@@ -74,6 +75,24 @@ impl PackageName {
 impl fmt::Display for PackageName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// Adapter that lets `AdbService` drive the `AdbTransport` seam using its
+/// existing `forensic_adb::Host` (adb server).
+struct TransportShim {
+    host: forensic_adb::Host,
+}
+
+impl AdbTransport for TransportShim {
+    async fn host_command(&self, command: &str) -> Result<String> {
+        if let Some(addr) = command.strip_prefix("host:connect:") {
+            return self.host.connect_device(addr).await.map_err(Into::into);
+        }
+        if let Some(addr) = command.strip_prefix("host:disconnect:") {
+            return self.host.disconnect_device(addr).await.map_err(Into::into);
+        }
+        bail!("Unsupported ADB host command: {command}")
     }
 }
 
@@ -943,6 +962,32 @@ impl AdbService {
                 result
             }
 
+            AdbCommand::ConnectWireless(endpoint) => {
+                let result = self.connect_wireless_endpoint(&endpoint).await;
+                AdbCommandCompletedEvent {
+                    command_type: AdbCommandKind::ConnectWireless,
+                    command_key: key.clone(),
+                    success: result.is_ok(),
+                }
+                .send_signal_to_dart();
+                match result {
+                    Ok(device) => {
+                        info!(serial = %device.serial, "Wireless ADB endpoint connected");
+                        self.refresh_adb_state().await;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        Toast::send(
+                            "Wireless ADB connect failed".to_string(),
+                            format!("{endpoint}: {e:#}"),
+                            true,
+                            None,
+                        );
+                        Err(e.context("Failed to connect to wireless ADB endpoint"))
+                    }
+                }
+            }
+
             AdbCommand::EnableWirelessAdb => {
                 let result = async {
                     let device = self.current_device().await?;
@@ -1290,6 +1335,40 @@ impl AdbService {
         self.device_update_sender
             .try_send(DeviceUpdateRequest::Apply { target, patch, completion: None })
             .context("Device update coordinator queue is unavailable")
+    }
+
+    /// Connects wirelessly to a Quest / Android device endpoint (`ip` or
+    /// `ip:port`; a bare IP uses the default ADB-over-Wi-Fi port 5555), then
+    /// switches the current device to it.
+    ///
+    /// Phase-1 path: the same adb-server host command (`host:connect:<addr>`)
+    /// and retry loop that `try_connect_wireless_adb` and the mDNS auto-connect
+    /// already use. Works whenever an adb server (host :5037) is reachable and
+    /// the headset listens on 5555 (wireless debugging enabled; the one-time
+    /// device-side pairing is done by the user).
+    ///
+    /// Backs the `AdbCommand::ConnectWireless` action used by the Manage-tab
+    /// "Install to headset" flow.
+    #[instrument(skip(self), err)]
+    pub(crate) async fn connect_wireless_endpoint(&self, endpoint: &str) -> Result<AdbDevice> {
+        let addr = crate::adb::transport::parse_adb_endpoint(endpoint)?;
+        let target = adb_target(addr);
+
+        // Fast path: already the selected device.
+        if let Some(current) = self.try_current_device().await
+            && current.serial == target
+        {
+            return Ok((*current).clone());
+        }
+
+        // Same host command + bounded retry as the mDNS path;
+        // `ensure_server_running` boots the adb server if it is not up yet.
+        self.try_connect_wireless_adb(addr).await?;
+
+        let preferred = *self.preferred_connection_type.read().await;
+        self.connect_device(Some(&target), preferred)
+            .await
+            .with_context(|| format!("Wireless device {target} did not come online"))
     }
 
     /// Connects to an ADB device

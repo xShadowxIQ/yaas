@@ -16,6 +16,7 @@ import '../dialogs/animated_uninstall_dialog.dart';
 import '../dialogs/backup_options_dialog.dart';
 import '../dialogs/downgrade_confirm_dialog.dart';
 import '../../utils/sideload_utils.dart';
+import '../dialogs/install_to_headset_button.dart';
 
 const _animationDuration = Duration(milliseconds: 200);
 const _cardPadding = EdgeInsets.symmetric(horizontal: 16.0, vertical: 4.0);
@@ -756,6 +757,7 @@ class _ManageAppsScreenState extends State<ManageAppsScreen> {
                   tooltip: l10n.appDetails,
                   onPressed: () => _showAppDetailsDialog(context, app),
                 ),
+                InstallToHeadsetButton(packageName: app.packageName),
                 if (_selectedCategory != AppCategory.system) ...[
                   _buildUpdateButton(context, app),
                   AnimatedAdbButton(

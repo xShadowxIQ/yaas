@@ -163,7 +163,8 @@ class _WirelessAdbToggleState extends State<_WirelessAdbToggle> {
       final signal = event.message;
       if (signal.commandKey == _commandKey &&
           (signal.commandType == AdbCommandKind.wirelessAdbEnable ||
-              signal.commandType == AdbCommandKind.wirelessAdbDisable)) {
+              signal.commandType == AdbCommandKind.wirelessAdbDisable ||
+              signal.commandType == AdbCommandKind.connectWireless)) {
         setState(() => _pendingState = null);
       }
     });
@@ -178,10 +179,52 @@ class _WirelessAdbToggleState extends State<_WirelessAdbToggle> {
   void _toggle(bool enabled) {
     if (_pendingState != null) return;
     setState(() => _pendingState = enabled);
+    if (!enabled) {
+      AdbRequest(
+        command: const AdbCommandDisableWirelessAdb(),
+        commandKey: _commandKey,
+      ).sendSignalToRust();
+      return;
+    }
+    // Enabling needs a Wi-Fi IP; on Android we enter it ourselves instead of
+    // shelling out to `ip route` on the device.
+    _promptAndConnectWireless();
+  }
+
+  Future<void> _promptAndConnectWireless() async {
+    final l10n = AppLocalizations.of(context);
+    final controller = TextEditingController();
+    final endpoint = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(l10n.connectHeadsetTitle),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          keyboardType: TextInputType.url,
+          decoration: InputDecoration(hintText: l10n.connectHeadsetHint),
+          onSubmitted: (value) => Navigator.of(context).pop(value),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(l10n.commonCancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(controller.text),
+            child: Text(l10n.connectHeadsetAction),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (!mounted) return;
+    if (endpoint == null || endpoint.trim().isEmpty) {
+      setState(() => _pendingState = null);
+      return;
+    }
     AdbRequest(
-      command: enabled
-          ? const AdbCommandEnableWirelessAdb()
-          : const AdbCommandDisableWirelessAdb(),
+      command: AdbCommandConnectWireless(value: endpoint.trim()),
       commandKey: _commandKey,
     ).sendSignalToRust();
   }

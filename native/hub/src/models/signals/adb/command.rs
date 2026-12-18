@@ -26,6 +26,9 @@ pub(crate) enum AdbCommand {
     ConnectTo(String),
     /// Enable ADB over Wi‑Fi on the current device and connect to it
     EnableWirelessAdb,
+    /// Connect to a wireless ADB endpoint (`ip` or `ip:port`, e.g. a Quest
+    /// headset on port 5555) through the adb server and switch to it
+    ConnectWireless(String),
     /// Disable ADB over Wi-Fi by switching the daemon to USB mode.
     DisableWirelessAdb,
     /// Connect or reset USB storage functions.
@@ -52,6 +55,7 @@ pub(crate) enum AdbCommandKind {
     ConnectTo,
     WirelessAdbEnable,
     WirelessAdbDisable,
+    ConnectWireless,
     StorageConnectionSet,
     RefreshDevice,
     RefreshPackages,
