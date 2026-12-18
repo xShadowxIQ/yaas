@@ -193,23 +193,8 @@ class _TaskListDialogState extends State<TaskListDialog>
                       .withValues(alpha: 0.7),
                 ),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: buildCopyableText(
-                    context,
-                    task.message,
-                    showIconOnHover: true,
-                    tooltipMessage:
-                        '${task.message}\n${AppLocalizations.of(context).clickToCopy}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ),
+              const Spacer(),
               if (!task.isFinished) ...[
-                const SizedBox(width: 8),
                 Text(
                   '${task.currentStep}/${task.totalSteps}',
                   style: TextStyle(
@@ -220,9 +205,38 @@ class _TaskListDialogState extends State<TaskListDialog>
                         .withValues(alpha: 0.6),
                   ),
                 ),
+                const SizedBox(width: 8),
+                if (task.stepProgress != null)
+                  Text(
+                    '${((task.stepProgress!.clamp(0.0, 1.0)) * 100).toStringAsFixed(0)}%',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                  ),
               ],
             ],
           ),
+          if (task.message.isNotEmpty)
+            buildCopyableText(
+              context,
+              task.message,
+              showIconOnHover: true,
+              tooltipMessage:
+                  '${task.message}\n${AppLocalizations.of(context).clickToCopy}',
+              maxLines: task.isFinished ? 3 : 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: task.status == TaskStatus.failed
+                    ? Theme.of(context).colorScheme.error
+                    : Theme.of(context)
+                        .colorScheme
+                        .onSurface
+                        .withValues(alpha: 0.8),
+              ),
+            ),
           if (!task.isFinished)
             LinearProgressIndicator(
               value: task.stepProgress, // null -> indeterminate

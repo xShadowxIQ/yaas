@@ -65,6 +65,9 @@ impl DownloaderSession {
     ) -> Arc<Self> {
         let http_client = reqwest::Client::builder()
             .user_agent(crate::USER_AGENT)
+            // A black-holed connect (mobile handoff, dead route) must error into
+            // the retry path instead of hanging the OS TCP timeout.
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 

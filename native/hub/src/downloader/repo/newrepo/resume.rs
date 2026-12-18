@@ -25,14 +25,20 @@ use tokio::{
 };
 use tokio_stream::StreamExt as _;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::downloader::{AppDownloadProgress, TransferSpeedTracker, TransferStats};
 
-use super::{send_with_cancellation, StagedRange, staged_download_ranges, validate_content_range};
+use super::{
+    send_with_cancellation, StagedRange, staged_download_ranges, validate_content_range,
+    READ_IDLE_TIMEOUT,
+};
 
 const RETRY_INITIAL_DELAY: Duration = Duration::from_secs(2);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+/// Cap on transient-failure retries. Unbounded retries made any persistent
+/// failure (dead host, blocked CDN) look like a download stuck at 0%.
+const STAGED_MAX_ATTEMPTS: u32 = 8;
 pub(crate) const STATE_FILE_SUFFIX: &str = "state";
 pub(crate) const PART_FILE_SUFFIX: &str = "part";
 const PROGRESS_INTERVAL_MILLIS: u128 = 500;
@@ -236,6 +242,7 @@ async fn download_intervals(
         ensure_not_cancelled(cancellation_token)?;
         let mut offset = start;
         let mut delay = super::RETRY_INITIAL_DELAY;
+        let mut attempts = 0_u32;
         loop {
             match download_interval(
                 &client,
@@ -261,11 +268,29 @@ async fn download_intervals(
                     if cancellation_token.is_cancelled() {
                         bail!("Operation cancelled");
                     }
+                    attempts += 1;
+                    if attempts >= STAGED_MAX_ATTEMPTS {
+                        error!(
+                            range_index = range.index,
+                            start,
+                            end,
+                            offset,
+                            attempts,
+                            error = %error,
+                            "Download failed after repeated transient errors"
+                        );
+                        return Err(error).with_context(|| {
+                            format!(
+                                "Downloading range {start}-{end} failed after {attempts} attempts"
+                            )
+                        });
+                    }
                     warn!(
                         range_index = range.index,
                         start,
                         end,
                         offset,
+                        attempts,
                         error = %error,
                         "Transient download error, retrying"
                     );
@@ -354,9 +379,15 @@ async fn download_interval(
             _ = cancellation_token.cancelled() => {
                 return Err(DownloadError::transient(anyhow!("Operation cancelled")))
             }
-            chunk = stream.next() => chunk
-                .transpose()
-                .map_err(|error| DownloadError::transient(error))?,
+            chunk = tokio_time::timeout(READ_IDLE_TIMEOUT, stream.next()) => match chunk {
+                Ok(chunk) => chunk.transpose().map_err(DownloadError::transient)?,
+                Err(_) => {
+                    return Err(DownloadError::transient(anyhow!(
+                        "Connection stalled: no data for {}s",
+                        READ_IDLE_TIMEOUT.as_secs()
+                    )))
+                }
+            },
         };
         let Some(chunk) = chunk else {
             break;
@@ -413,7 +444,8 @@ async fn request_with_retry(
                 let retryable = error
                     .downcast_ref::<reqwest::Error>()
                     .map(is_transient_request_error)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || error.is::<super::HeadersTimeoutError>();
                 if !retryable {
                     return Err(error).with_context(|| format!("Request to {url} failed"));
                 }
@@ -421,6 +453,11 @@ async fn request_with_retry(
             }
         }
         attempt += 1;
+        if attempt >= STAGED_MAX_ATTEMPTS {
+            return Err(anyhow!(
+                "Request to {url} failed after {attempt} attempts (transient network errors)"
+            ));
+        }
         send_status(
             progress_tx,
             if range.is_some() {

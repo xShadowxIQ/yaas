@@ -196,6 +196,11 @@ class StatusBar extends StatelessWidget {
     final hasActiveTasks = activeTasks.isNotEmpty;
     final hasRecentTasks = recentTasks.isNotEmpty;
     final failedCount = taskState.failedTaskCount;
+    // When exactly one task is running, show its live status message (e.g.
+    // "Downloading (45.2%) - 3.1 MB/s") instead of a bare task count.
+    final singleActiveMessage = activeTasks.length == 1
+        ? activeTasks.first.message
+        : '';
 
     return Material(
       color: Colors.transparent,
@@ -219,7 +224,16 @@ class StatusBar extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              Text(l10n.activeTasks(activeTasks.length)),
+              Flexible(
+                child: Text(
+                  singleActiveMessage.isNotEmpty
+                      ? singleActiveMessage
+                      : l10n.activeTasks(activeTasks.length),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
             ] else ...[
               Icon(
                 failedCount > 0
@@ -293,9 +307,11 @@ class StatusBar extends StatelessWidget {
               ],
               // Right side
               const Spacer(),
-              Consumer<TaskState>(
-                builder: (context, taskState, _) =>
-                    _buildTaskStatus(context, taskState, l10n),
+              Flexible(
+                child: Consumer<TaskState>(
+                  builder: (context, taskState, _) =>
+                      _buildTaskStatus(context, taskState, l10n),
+                ),
               ),
             ],
           ),

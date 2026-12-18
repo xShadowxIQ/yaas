@@ -38,6 +38,26 @@ const YAAS_KEY_HEADER: &str = "x-yaas-key";
 const STREAM_PROGRESS_INTERVAL_MILLIS: u128 = 500;
 const SPEED_SAMPLE_WINDOW: Duration = Duration::from_secs(4);
 const SLOW_NETWORK_WARNING_THRESHOLD: Duration = Duration::from_secs(8);
+/// Bound on waiting for response headers. Without it a server that accepts
+/// the TCP connection but never answers parks the task at 0% forever.
+const RESPONSE_HEADERS_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on waiting for the next body chunk. A stalled body (server or
+/// middlebox stops sending) must surface as a transient error so the retry
+/// loop can resume the transfer.
+pub(crate) const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Marker error so retry classification can treat header timeouts as
+/// transient without depending on reqwest internals (reqwest::Error has no
+/// public constructor).
+#[derive(Debug)]
+pub(crate) struct HeadersTimeoutError;
+
+impl std::fmt::Display for HeadersTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "timed out waiting for response headers")
+    }
+}
+
+impl std::error::Error for HeadersTimeoutError {}
 const LOCAL_DOWNLOAD_METADATA_PATHS: [&str; 2] = ["metadata.json", "release.json"];
 const STAGED_DOWNLOAD_WORKERS: usize = 4;
 const STAGED_MIN_PART_SIZE: u64 = 32 * 1024 * 1024;
@@ -702,6 +722,8 @@ async fn stream_package_to_pipe(
         tokio::pin!(next_chunk);
         let slow_warning = tokio_time::sleep(SLOW_NETWORK_WARNING_THRESHOLD);
         tokio::pin!(slow_warning);
+        let read_deadline = tokio_time::sleep(READ_IDLE_TIMEOUT);
+        tokio::pin!(read_deadline);
         let mut warned_slow = false;
         let maybe_chunk = loop {
             tokio::select! {
@@ -717,6 +739,14 @@ async fn stream_package_to_pipe(
                         waiting_for = if seen_first_chunk { "YARC chunk" } else { "first YARC byte" },
                         wait_ms = SLOW_NETWORK_WARNING_THRESHOLD.as_millis() as u64,
                         "YARC stream is slow"
+                    );
+                },
+                _ = &mut read_deadline => {
+                    // Stalled body: surface as an error so the streamed retry
+                    // loop restarts the transfer instead of hanging forever.
+                    bail!(
+                        "Connection stalled: no data for {}s",
+                        READ_IDLE_TIMEOUT.as_secs()
                     );
                 },
                 chunk = &mut next_chunk => break chunk,
@@ -773,6 +803,8 @@ pub(crate) async fn send_with_cancellation(
     tokio::pin!(response);
     let slow_warning = tokio_time::sleep(SLOW_NETWORK_WARNING_THRESHOLD);
     tokio::pin!(slow_warning);
+    let headers_deadline = tokio_time::sleep(RESPONSE_HEADERS_TIMEOUT);
+    tokio::pin!(headers_deadline);
     let mut warned_slow = false;
 
     loop {
@@ -788,6 +820,12 @@ pub(crate) async fn send_with_cancellation(
                     wait_ms = SLOW_NETWORK_WARNING_THRESHOLD.as_millis() as u64,
                     "Still waiting for response headers"
                 );
+            }
+            _ = &mut headers_deadline => {
+                // Header wait exceeded the deadline: fail as a transient error
+                // so callers retry instead of hanging forever.
+                warn!(url, timeout_s = RESPONSE_HEADERS_TIMEOUT.as_secs(), "Response headers timed out");
+                break Err(anyhow::Error::new(HeadersTimeoutError));
             }
             result = &mut response => break Ok(result?),
         }
