@@ -87,6 +87,18 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     }
   }
 
+  /// Returns the release folder ([DownloadEntry.path]) that contains [apk].
+  String? _releaseFolderForApk(String apk) {
+    for (final e in _entries) {
+      final p = e.path;
+      if (p.isEmpty) continue;
+      if (apk.startsWith('${p}${Platform.pathSeparator}')) {
+        return p;
+      }
+    }
+    return null;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -200,7 +212,9 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
             ..._foundApks.map((apk) {
               final parts = apk.split(sep);
               final name = parts.isEmpty ? apk : parts.last;
-              final folder = parts.length >= 2 ? parts[parts.length - 2] : '';
+              final releaseFolder =
+                  _releaseFolderForApk(apk) ?? File(apk).parent.path;
+              final folder = releaseFolder.split(sep).last;
               return ListTile(
                 dense: true,
                 contentPadding: EdgeInsets.zero,
@@ -218,7 +232,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                 trailing: FilledButton.icon(
                   icon: const Icon(Icons.download, size: 18),
                   label: Text(l10n.install),
-                  onPressed: () => SideloadUtils.installApp(apk, false),
+                  onPressed: () => _installFoundApk(releaseFolder),
                 ),
               );
             }),
@@ -226,6 +240,18 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
         ),
       ),
     );
+  }
+
+  /// Installs the release folder for the found APK via the local dir
+  /// installer (TaskInstallLocalApp), so the OBB in the folder is pushed.
+  Future<void> _installFoundApk(String folder) async {
+    for (final entry in _entries) {
+      if (entry.path == folder) {
+        await _installEntry(entry);
+        return;
+      }
+    }
+    SideloadUtils.installApp(folder, true);
   }
 
   Future<void> _installEntry(DownloadEntry entry) async {
