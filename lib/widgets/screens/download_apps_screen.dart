@@ -391,6 +391,50 @@ class _DownloadAppsScreenState extends State<DownloadAppsScreen> {
     ).sendSignalToRust();
   }
 
+  Widget _buildAppBarOverflowMenu({
+    required bool showFilter,
+    required bool showFavorites,
+    required bool showCheckbox,
+    required bool showPopularity,
+    required bool showSort,
+  }) {
+    final l10n = AppLocalizations.of(context);
+    return PopupMenuButton<void>(
+      icon: const Icon(Icons.more_vert),
+      itemBuilder: (context) => [
+        if (showFilter) PopupMenuItem(child: _buildFilterButton()),
+        if (showFavorites)
+          PopupMenuItem(
+            child: IconButton(
+              icon: Icon(
+                _showOnlyFavorites ? Icons.star : Icons.star_border,
+              ),
+              tooltip: _showOnlyFavorites
+                  ? l10n.showAllItems
+                  : l10n.showFavoritesOnly,
+              onPressed: _toggleShowOnlyFavorites,
+            ),
+          ),
+        if (showCheckbox)
+          PopupMenuItem(
+            child: IconButton(
+              icon: Icon(_showCheckboxes
+                  ? Icons.check_box
+                  : Icons.check_box_outline_blank),
+              tooltip: l10n.multiSelect,
+              onPressed: _toggleCheckboxVisibility,
+            ),
+          ),
+        if (showPopularity)
+          PopupMenuItem(child: _buildPopularityRangeButton()),
+        if (showSort)
+          PopupMenuItem(
+            child: _buildSortButton(isSearchMode: _searchQuery.isNotEmpty),
+          ),
+      ],
+    );
+  }
+
   Widget _buildSortButton({required bool isSearchMode}) {
     final l10n = AppLocalizations.of(context);
 
@@ -974,36 +1018,55 @@ class _DownloadAppsScreenState extends State<DownloadAppsScreen> {
 
         final showHeaderActions =
             hasDownloader && !showDownloaderInit && !showDownloaderError;
+        final narrow = MediaQuery.sizeOf(context).width < 600;
         return PageScaffold(
           title: l10n.availableApps,
           actions: [
             if (showHeaderActions) ...[
-              if (!_showOnlySelected) Expanded(child: _buildSearchButton()),
-              if (_showCheckboxes) _buildFilterButton(),
-              IconButton(
-                icon: Icon(
-                  _showOnlyFavorites ? Icons.star : Icons.star_border,
+              if (narrow) ...[
+                if (!_showOnlySelected) Expanded(child: _buildSearchButton()),
+                IconButton(
+                  icon: const Icon(Icons.refresh),
+                  tooltip: l10n.refresh,
+                  onPressed:
+                      cloudAppsState.isLoading ? null : cloudAppsState.refresh,
                 ),
-                tooltip: _showOnlyFavorites
-                    ? l10n.showAllItems
-                    : l10n.showFavoritesOnly,
-                onPressed: _toggleShowOnlyFavorites,
-              ),
-              IconButton(
-                icon: Icon(_showCheckboxes
-                    ? Icons.check_box
-                    : Icons.check_box_outline_blank),
-                tooltip: l10n.multiSelect,
-                onPressed: _toggleCheckboxVisibility,
-              ),
-              _buildPopularityRangeButton(),
-              _buildSortButton(isSearchMode: _searchQuery.isNotEmpty),
-              IconButton(
-                icon: const Icon(Icons.refresh),
-                tooltip: l10n.refresh,
-                onPressed:
-                    cloudAppsState.isLoading ? null : cloudAppsState.refresh,
-              ),
+              ] else ...[
+                if (!_showOnlySelected) Expanded(child: _buildSearchButton()),
+                if (_showCheckboxes) _buildFilterButton(),
+                IconButton(
+                  icon: Icon(
+                    _showOnlyFavorites ? Icons.star : Icons.star_border,
+                  ),
+                  tooltip: _showOnlyFavorites
+                      ? l10n.showAllItems
+                      : l10n.showFavoritesOnly,
+                  onPressed: _toggleShowOnlyFavorites,
+                ),
+                IconButton(
+                  icon: Icon(_showCheckboxes
+                      ? Icons.check_box
+                      : Icons.check_box_outline_blank),
+                  tooltip: l10n.multiSelect,
+                  onPressed: _toggleCheckboxVisibility,
+                ),
+                _buildPopularityRangeButton(),
+                _buildSortButton(isSearchMode: _searchQuery.isNotEmpty),
+                IconButton(
+                  icon: const Icon(Icons.refresh),
+                  tooltip: l10n.refresh,
+                  onPressed:
+                      cloudAppsState.isLoading ? null : cloudAppsState.refresh,
+                ),
+              ],
+              if (narrow)
+                _buildAppBarOverflowMenu(
+                  showFilter: _showCheckboxes,
+                  showFavorites: true,
+                  showCheckbox: true,
+                  showPopularity: true,
+                  showSort: true,
+                ),
             ],
           ],
           body: Column(

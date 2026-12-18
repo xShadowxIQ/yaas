@@ -336,22 +336,50 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     return PageScaffold(
       title: l10n.downloadsTitle,
       actions: [
-        IconButton(
-          tooltip: l10n.deleteAllDownloads,
-          onPressed: _confirmDeleteAllDownloads,
-          icon: const Icon(Icons.delete_sweep),
-        ),
-        IconButton(
-          tooltip: l10n.openDownloadsFolder,
-          onPressed: _openDownloadsRoot,
-          icon: const Icon(Icons.folder_open),
-        ),
-        _buildSortButton(),
-        IconButton(
-          tooltip: l10n.refresh,
-          onPressed: _refresh,
-          icon: const Icon(Icons.refresh),
-        ),
+        if (MediaQuery.sizeOf(context).width < 600) ...[
+          IconButton(
+            tooltip: l10n.refresh,
+            onPressed: _refresh,
+            icon: const Icon(Icons.refresh),
+          ),
+          _buildSortButton(),
+          PopupMenuButton<void>(
+            icon: const Icon(Icons.more_vert),
+            itemBuilder: (context) => [
+              PopupMenuItem(
+                child: IconButton(
+                  tooltip: l10n.deleteAllDownloads,
+                  onPressed: _confirmDeleteAllDownloads,
+                  icon: const Icon(Icons.delete_sweep),
+                ),
+              ),
+              PopupMenuItem(
+                child: IconButton(
+                  tooltip: l10n.openDownloadsFolder,
+                  onPressed: _openDownloadsRoot,
+                  icon: const Icon(Icons.folder_open),
+                ),
+              ),
+            ],
+          ),
+        ] else ...[
+          IconButton(
+            tooltip: l10n.deleteAllDownloads,
+            onPressed: _confirmDeleteAllDownloads,
+            icon: const Icon(Icons.delete_sweep),
+          ),
+          IconButton(
+            tooltip: l10n.openDownloadsFolder,
+            onPressed: _openDownloadsRoot,
+            icon: const Icon(Icons.folder_open),
+          ),
+          _buildSortButton(),
+          IconButton(
+            tooltip: l10n.refresh,
+            onPressed: _refresh,
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
       ],
       body: _loading
           ? const Center(child: CircularProgressIndicator())
