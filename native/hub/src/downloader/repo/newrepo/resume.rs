@@ -582,6 +582,12 @@ pub(crate) async fn download_package_staged_resumable(
         .open(&part_path)
         .await
         .with_context(|| format!("Failed to open {}", part_path.display()))?;
+    // On Android the staged `.part` lives on FUSE-backed shared storage where
+    // `set_len` allocates rather than sparsifying, doubling the peak space of
+    // the download (full container plus extracted tree). The free-space guard
+    // in `newrepo.rs` covers the requirement instead, so skip the prealloc
+    // there. On other platforms it stays as a sparse reservation.
+    #[cfg(not(target_os = "android"))]
     file.set_len(total_bytes)
         .await
         .with_context(|| format!("Failed to preallocate {}", part_path.display()))?;
