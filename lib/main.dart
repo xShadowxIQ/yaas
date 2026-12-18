@@ -17,6 +17,7 @@ import 'package:rinf/rinf.dart';
 import 'package:toastification/toastification.dart'; // TODO: find an alternative
 import 'src/bindings/bindings.dart' as messages;
 import 'widgets/screens/error_screen.dart';
+import 'widgets/screens/first_run_setup_screen.dart';
 import 'widgets/common/drag_drop_overlay.dart';
 import 'providers/device_state.dart';
 import 'providers/adb_state.dart';
@@ -387,6 +388,18 @@ class _SinglePageState extends State<SinglePage> {
         _currentPageKey = startupKey;
       }
       _startupApplied = true;
+    }
+
+    // First run: show the folder setup wizard until it is completed once.
+    if (settingsState.hasLoaded && !settingsState.settings.setupCompleted) {
+      return Scaffold(
+        body: FirstRunSetupWizard(
+          settings: settingsState.settings,
+          onComplete: (settings) {
+            Provider.of<SettingsState>(context, listen: false).save(settings);
+          },
+        ),
+      );
     }
 
     // Handle external navigation requests
