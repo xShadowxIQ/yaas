@@ -393,7 +393,7 @@ impl DownloadsCatalog {
         );
         ensure!(canon_req.is_dir(), "Download path is not a directory");
         info!(path = %canon_req.display(), "Deleting download directory");
-        fs::remove_dir_all(&canon_req).await.context("Failed to delete download directory")?;
+        remove_download_dir(&canon_req).await?;
         Ok(())
     }
 
@@ -421,17 +421,81 @@ impl DownloadsCatalog {
                 continue;
             }
             if dir.exists() {
-                match fs::remove_dir_all(&dir).await {
+                match remove_download_dir(&dir).await {
                     Ok(()) => {
                         removed += 1;
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        warn!(path = %dir.display(), error = %format!("{e:#}"), "delete_all: skipping undeleteable download");
                         skipped += 1;
                     }
                 }
             }
         }
         Ok((removed, skipped))
+    }
+}
+
+/// Retry recursive delete a few times. Android/FUSE can return transient
+/// ENOTEMPTY (os error 39) while the filesystem finishes releasing entries.
+async fn remove_dir_all_retry(dir: &Path, attempts: u32) -> Result<()> {
+    for i in 0..attempts {
+        match fs::remove_dir_all(dir).await {
+            Ok(()) => return Ok(()),
+            Err(e) if i + 1 < attempts => {
+                warn!(path = %dir.display(), error = %e, "remove_dir_all failed, retrying");
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    250 * (u64::from(i) + 1),
+                ))
+                .await;
+            }
+            Err(e) => {
+                return Err(e).context("Failed to delete download directory");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delete a download tree, tolerating Android shared-storage quirks.
+///
+/// If in-place recursive delete keeps failing (a file still open in the
+/// package installer, FUSE ENOTEMPTY/EBUSY/EPERM), rename the tree aside to a
+/// hidden sibling first: a same-filesystem rename succeeds even when unlink
+/// does not, and it immediately moves the entry out of the downloads root/UI.
+/// The actual unlink is then retried in the background.
+async fn remove_download_dir(dir: &Path) -> Result<()> {
+    match remove_dir_all_retry(dir, 3).await {
+        Ok(()) => Ok(()),
+        Err(direct_err) => {
+            let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+            let name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download");
+            let aside = parent.join(format!(".{name}.deleted-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&aside).await;
+            match fs::rename(dir, &aside).await {
+                Ok(()) => {
+                    info!(path = %dir.display(), aside = %aside.display(),
+                        "Moved download aside for deferred deletion");
+                    let cleanup = aside.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = remove_dir_all_retry(&cleanup, 5).await {
+                            warn!(path = %cleanup.display(), error = %format!("{e:#}"),
+                                "Deferred download cleanup left a hidden dir; safe to remove manually");
+                        }
+                    });
+                    Ok(())
+                }
+                Err(rename_err) => {
+                    warn!(path = %dir.display(),
+                        direct = %format!("{direct_err:#}"), rename = %rename_err,
+                        "Rename-aside failed; returning original delete error");
+                    Err(direct_err)
+                }
+            }
+        }
     }
 }
 
