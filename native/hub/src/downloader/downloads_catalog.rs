@@ -126,7 +126,8 @@ impl DownloadsCatalog {
                             }
                         }
                     } else {
-                        panic!("DeleteDownloadRequest receiver closed");
+                        error!("DeleteDownloadRequest receiver closed; stopping delete handler");
+                        break;
                     }
                 }
                 request = delete_all_receiver.recv() => {
