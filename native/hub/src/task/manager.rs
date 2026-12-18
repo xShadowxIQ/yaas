@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result};
 use rinf::{DartSignal, RustSignal};
 use tokio::{
-    sync::{Mutex, Notify, RwLock, Semaphore},
+    sync::{Mutex, Notify, RwLock, Semaphore, broadcast},
     time::timeout,
 };
 use tokio_stream::{StreamExt, wrappers::WatchStream};
@@ -171,9 +171,15 @@ impl TaskManager {
         settings_handler: Arc<SettingsHandler>,
     ) -> Arc<Self> {
         let mut settings_stream = WatchStream::new(settings_handler.subscribe());
-        let initial_settings = futures::executor::block_on(settings_stream.next())
-            .expect("Settings stream closed on task manager init");
+        let initial_settings = match futures::executor::block_on(settings_stream.next()) {
+            Some(settings) => settings,
+            None => {
+                warn!("Settings stream closed on task manager init; using default settings");
+                Settings::default()
+            }
+        };
 
+        let mut resume_rx = downloader_manager.subscribe_resume_candidates();
         let handle = Arc::new(Self {
             adb_semaphore: Semaphore::new(1),
             download_semaphore: Semaphore::new(1),
@@ -192,6 +198,36 @@ impl TaskManager {
             let handle = handle.clone();
             async move {
                 handle.receive_requests().await;
+            }
+        });
+
+        // Re-enqueue downloads that were interrupted by process death. The
+        // downloader session announces candidates after the launch-time catalog
+        // load; enqueueing them as regular `Task::Download` tasks makes them
+        // appear in `TaskState` (which drives the foreground service) and lets
+        // users cancel them like any other download.
+        tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = handle.shutdown_token.cancelled() => break,
+                        candidates = resume_rx.recv() => {
+                            match candidates {
+                                Ok(candidates) => {
+                                    for (full_name, true_package_name) in candidates {
+                                        debug!(app = %full_name, "Re-enqueueing interrupted download");
+                                        handle.clone().enqueue_task(Task::Download(full_name, true_package_name)).await;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                    warn!(skipped, "Resume candidate listener lagged");
+                                }
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
             }
         });
 
@@ -233,14 +269,16 @@ impl TaskManager {
                     if let Some(request) = request {
                         self.clone().enqueue_task(request.message.task).await;
                     } else {
-                        panic!("TaskRequest receiver closed");
+                        info!("TaskRequest receiver closed; stopping task request handler");
+                        break;
                     }
                 }
                 cancel_request = cancel_request_receiver.recv() => {
                     if let Some(cancel_request) = cancel_request {
                         self.clone().cancel_task(cancel_request.message.task_id).await;
                     } else {
-                        panic!("TaskCancelRequest receiver closed");
+                        info!("TaskCancelRequest receiver closed; stopping task request handler");
+                        break;
                     }
                 }
             }

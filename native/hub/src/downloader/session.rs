@@ -15,7 +15,7 @@ use crate::{
     adb::PackageName,
     downloader::{AppDownloadProgress, TransferStats, cloud_api, download_metadata, repo},
     models::{
-        CloudApp, Settings,
+        CloudApp, DownloadMode, Settings,
         signals::{
             cloud_apps::list::{CloudAppsChangedEvent, LoadCloudAppsRequest},
             downloads_local::DownloadsChanged,
@@ -36,6 +36,10 @@ pub(crate) struct DownloaderSession {
     settings: watch::Receiver<Settings>,
     cancel_token: CancellationToken,
     http_client: reqwest::Client,
+    /// Hands interrupted-download candidates to `TaskManager` via the
+    /// `DownloaderManager` broadcast so they go through the normal task queue
+    /// (which is what drives Dart `TaskState` and the foreground service).
+    resume_tx: tokio::sync::broadcast::Sender<super::manager::ResumeCandidates>,
 }
 
 #[derive(Default)]
@@ -57,11 +61,12 @@ struct CatalogLoad {
 }
 
 impl DownloaderSession {
-    #[instrument(level = "debug", skip(repo, settings_handler))]
+    #[instrument(level = "debug", skip(repo, settings_handler, resume_tx))]
     pub(super) fn new(
         repo: repo::Repo,
         cache_dir: PathBuf,
         settings_handler: Arc<SettingsHandler>,
+        resume_tx: tokio::sync::broadcast::Sender<super::manager::ResumeCandidates>,
     ) -> Arc<Self> {
         let http_client = reqwest::Client::builder()
             .user_agent(crate::USER_AGENT)
@@ -86,6 +91,7 @@ impl DownloaderSession {
             settings_handler,
             cancel_token: CancellationToken::new(),
             http_client,
+            resume_tx,
         });
 
         let session = handle.clone();
@@ -280,6 +286,7 @@ impl DownloaderSession {
         };
         self.publish_catalog(result.clone()).await;
         self.maybe_auto_download_test(&result).await;
+        self.announce_interrupted_downloads(&result).await;
         if !result.apps.is_empty() {
             match cloud_api::load_popularity_for_apps(&self.http_client, &mut result.apps).await {
                 Ok(()) => {
@@ -303,6 +310,73 @@ impl DownloaderSession {
     /// The repository cache lives in `<app-dir>/downloader_cache/<config-id>`.
     fn app_dir(&self) -> Option<PathBuf> {
         self.cache_dir.parent().and_then(|dir| dir.parent()).map(|dir| dir.to_path_buf())
+    }
+
+    /// Finds downloads that were interrupted by process death.
+    ///
+    /// Staged downloads keep their partial container under
+    /// `<downloads>/.yaas_partial/<sanitized destination_name>/`; a `<blob>.state`
+    /// next to a non-empty `<blob>.part` means the download can resume from the
+    /// completed byte ranges (`download_package_staged_resumable`). Re-issuing the
+    /// normal download path reuses that partial. Returns `(full_name,
+    /// true_package_name)` pairs for apps that have no destination folder yet but
+    /// do have a resumable partial. Runs after the catalog loads so the
+    /// launch-time manifest is available.
+    ///
+    /// The caller (`TaskManager`) re-enqueues the returned apps as regular
+    /// `Task::Download` tasks, so the resumed progress reaches `TaskState` on the
+    /// Dart side and drives the foreground service (the service is only started
+    /// by `TaskState` seeing a running/waiting download task).
+    async fn find_interrupted_downloads(
+        &self,
+        catalog: &repo::RepoAppList,
+    ) -> Vec<(String, String)> {
+        let (download_mode, root) = {
+            let settings = self.settings.borrow();
+            (settings.download_mode, settings.downloads_location())
+        };
+        if download_mode != DownloadMode::Staged {
+            return Vec::new();
+        }
+        if !tokio::fs::try_exists(root.join(".yaas_partial")).await.unwrap_or(false) {
+            return Vec::new();
+        }
+        let repo = self.repo.read().await.clone();
+        let mut interrupted = Vec::new();
+        for app in &catalog.apps {
+            let full_name = &app.full_name;
+            // A destination folder means extraction finished (or is running);
+            // only downloads killed before that need resuming.
+            if root.join(full_name).exists() {
+                continue;
+            }
+            if !repo.has_pending_partial_download(&root, full_name).await {
+                continue;
+            }
+            if PackageName::parse(&app.true_package_name).is_err() {
+                warn!(
+                    app = %full_name,
+                    package = %app.true_package_name,
+                    "resume: invalid package name, skipping"
+                );
+                continue;
+            }
+            info!(app = %full_name, "Resuming interrupted download");
+            interrupted.push((full_name.clone(), app.true_package_name.clone()));
+        }
+        interrupted
+    }
+
+    /// Searches for interrupted downloads and hands them to `TaskManager`.
+    async fn announce_interrupted_downloads(&self, catalog: &repo::RepoAppList) {
+        let interrupted = self.find_interrupted_downloads(catalog).await;
+        if interrupted.is_empty() {
+            return;
+        }
+        debug!(count = interrupted.len(), "Announcing interrupted downloads for resume");
+        if self.resume_tx.send(interrupted).is_err() {
+            debug!("No listener for interrupted download resume candidates");
+        }
     }
 
     /// Test hook: downloads a release automatically when
@@ -491,6 +565,7 @@ mod tests {
             settings_handler,
             cancel_token: CancellationToken::new(),
             http_client: reqwest::Client::new(),
+            resume_tx: tokio::sync::broadcast::channel(1).0,
         });
         (dir, session)
     }

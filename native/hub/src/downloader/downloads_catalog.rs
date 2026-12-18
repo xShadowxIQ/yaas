@@ -39,6 +39,14 @@ impl DownloadCleanupProtection {
     }
 }
 
+/// Fallback downloads root when the settings stream is already closed.
+///
+/// Mirrors the platform default used when no setting is persisted, so a
+/// reopened app can still list downloads instead of crashing on init.
+fn default_downloads_root() -> PathBuf {
+    PathBuf::from("downloads")
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DownloadsCatalog {
     root: Arc<tokio::sync::RwLock<PathBuf>>,
@@ -46,8 +54,15 @@ pub(crate) struct DownloadsCatalog {
 
 impl DownloadsCatalog {
     pub(crate) fn new(mut settings_stream: WatchStream<Settings>) -> Arc<Self> {
-        let initial_settings = futures::executor::block_on(settings_stream.next())
-            .expect("Settings stream closed on downloads handler init");
+        let Some(initial_settings) = futures::executor::block_on(settings_stream.next()) else {
+            // The settings channel closed before the catalog was created (the
+            // Flutter engine can go away during a reopen). Fall back to the
+            // platform default downloads directory instead of panicking.
+            info!("Settings stream closed on downloads handler init; using default downloads root");
+            return Arc::new(Self {
+                root: Arc::new(tokio::sync::RwLock::new(default_downloads_root())),
+            });
+        };
 
         let handler = Arc::new(Self {
             root: Arc::new(tokio::sync::RwLock::new(initial_settings.downloads_location())),
@@ -61,7 +76,7 @@ impl DownloadsCatalog {
                     debug!(dir = %settings.downloads_location().display(), "Downloads location updated");
                     *handler.root.write().await = settings.downloads_location();
                 }
-                panic!("Settings stream closed");
+                info!("Settings stream closed; stopping downloads location watcher");
             });
         }
 
@@ -97,7 +112,8 @@ impl DownloadsCatalog {
                             }
                         }
                     } else {
-                        panic!("GetDownloadsRequest receiver closed");
+                        info!("GetDownloadsRequest receiver closed; stopping downloads handler");
+                        break;
                     }
                 }
                 request = get_dir_receiver.recv() => {
@@ -107,7 +123,8 @@ impl DownloadsCatalog {
                         debug!(dir = %dir.display(), "Sending downloads directory path");
                         GetDownloadsDirectoryResponse { path: dir.to_string_lossy().into_owned() }.send_signal_to_dart();
                     } else {
-                        panic!("GetDownloadsDirectoryRequest receiver closed");
+                        info!("GetDownloadsDirectoryRequest receiver closed; stopping downloads handler");
+                        break;
                     }
                 }
                 request = delete_receiver.recv() => {
@@ -144,7 +161,8 @@ impl DownloadsCatalog {
                             }
                         }
                     } else {
-                        panic!("DeleteAllDownloadsRequest receiver closed");
+                        info!("DeleteAllDownloadsRequest receiver closed; stopping downloads handler");
+                        break;
                     }
                 }
             }

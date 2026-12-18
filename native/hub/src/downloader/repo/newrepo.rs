@@ -215,6 +215,39 @@ impl NewRepo {
         Ok(RepoAppList { apps, donation_blacklist: Vec::new() })
     }
 
+    /// Whether the partial directory for `destination_parent/destination_name`
+    /// still holds a resumable staged download: a `<blob>.state` next to a
+    /// non-empty `<blob>.part`.
+    ///
+    /// Used on startup to decide if an interrupted download should be
+    /// re-enqueued. Staged partials are namespaced per destination folder:
+    /// `.yaas_partial/<sanitized destination_name>/` (see `partial_dir_for`).
+    pub(super) async fn has_pending_partial_download(
+        &self,
+        destination_parent: &Path,
+        destination_name: &str,
+    ) -> bool {
+        let parent = partial_dir_for(destination_parent, destination_name);
+        let mut entries = match fs::read_dir(&parent).await {
+            Ok(entries) => entries,
+            Err(_) => return false,
+        };
+        let mut blobs: Vec<String> = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(&format!(".{}", resume::STATE_FILE_SUFFIX)) {
+                blobs.push(stem.to_string());
+            }
+        }
+        for blob in blobs {
+            let part = parent.join(format!("{}.{}", blob, resume::PART_FILE_SUFFIX));
+            if fs::metadata(&part).await.map(|meta| meta.len() > 0).unwrap_or(false) {
+                return true;
+            }
+        }
+        false
+    }
+
     #[instrument(
         level = "debug",
         name = "repo.download_app",
