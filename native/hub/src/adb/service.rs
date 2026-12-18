@@ -1985,12 +1985,20 @@ impl AdbService {
                     Ok(p) => p,
                     Err(e) => {
                         let e = e.context("ADB binary not found");
-                        Toast::send(
-                            "ADB binary not found".to_string(),
-                            format!("{:#}", e),
-                            true,
-                            None,
-                        );
+                        // Android has no local adb binary/server: on-device
+                        // install uses the system package installer and the
+                        // headset transport is in-process. Don't pop the
+                        // desktop-only "ADB binary not found" toast at startup
+                        // (it fired 3x). The error is still logged + state set.
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            Toast::send(
+                                "ADB binary not found".to_string(),
+                                format!("{:#}", e),
+                                true,
+                                None,
+                            );
+                        }
                         self.set_adb_state(AdbState::ServerStartFailed).await;
                         return Err(e);
                     }
