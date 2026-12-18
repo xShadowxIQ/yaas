@@ -140,6 +140,16 @@ jobs:
           print(open(path, encoding="utf-8").read())
           PYEOF
 
+      - name: Add FileProvider so downloaded files/folders can be opened
+        run: |
+          # openPath hands a file/directory URI to the system file manager.
+          # FileProvider has to be declared in the manifest and its path
+          # resource has to exist under res/xml; both are injected into the
+          # generated android/ tree here (android/ is not in the repo).
+          python3 scripts/patch_android_fileprovider.py android
+          cat android/app/src/main/res/xml/file_paths.xml
+          grep -n -A6 "FileProvider" android/app/src/main/AndroidManifest.xml
+
       - name: Patch MainActivity with Wi-Fi multicast lock (mDNS device discovery)
         run: |
           # Android drops multicast packets unless the app holds a

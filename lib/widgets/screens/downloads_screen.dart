@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../../utils/sideload_utils.dart';
@@ -423,10 +424,32 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
         await Process.run('open', [folderPath]);
       } else if (Platform.isWindows) {
         await Process.run('explorer', [folderPath]);
+      } else if (Platform.isAndroid) {
+        // Hand the path to the native side: files are exposed through a
+        // FileProvider uri, directories through a SAF document uri, so the
+        // system file manager can actually browse them (Android 13+ blocks
+        // file managers from browsing Android/data/<pkg> directly).
+        try {
+          final channel = MethodChannel('yaas/storage');
+          await channel.invokeMethod<bool>(
+            'openPath',
+            <String, String>{'path': folderPath},
+          );
+        } catch (_) {
+          // Fallback: copy the path and surface the in-app APK list,
+          // which is the supported way to locate and install downloaded games.
+          _scanForApks(_entries);
+          if (mounted) {
+            final l10n = AppLocalizations.of(context);
+            SideloadUtils.showInfoToast(
+              context,
+              l10n.unsupportedPlatform,
+              l10n.folderPathCopied,
+            );
+          }
+        }
       } else {
-        // Android 13+ blocks system file managers from browsing
-        // Android/data/<pkg>. Copy the path and surface the in-app APK list,
-        // which is the supported way to locate and install downloaded games.
+        // Unknown platform: copy the path and surface the in-app APK list.
         _scanForApks(_entries);
         if (mounted) {
           final l10n = AppLocalizations.of(context);

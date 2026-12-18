@@ -34,9 +34,11 @@ import android.util.Log
 import androidx.annotation.NonNull
 import androidx.annotation.Nullable
 import androidx.core.app.NotificationCompat
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 import {pkg}.R
 
 // ============================================================
@@ -158,12 +160,14 @@ class MainActivity : FlutterActivity() {{
         private const val STORAGE_CHANNEL = "yaas/storage"
         private const val PICK_DIRECTORY_REQUEST = 4242
         private const val TAG = "YaasMainActivity"
+        private const val FILE_PROVIDER_AUTHORITY = "io.github.skrimix.yaas.yaas.fileprovider"
     }}
 
     private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
     private var downloadsChannel: MethodChannel? = null
     private var storageChannel: MethodChannel? = null
     private var pendingPickDirectoryResult: MethodChannel.Result? = null
+    private var grantedTreeUri: Uri? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {{
         super.onCreate(savedInstanceState)
@@ -174,6 +178,12 @@ class MainActivity : FlutterActivity() {{
         multicastLock = wifi.createMulticastLock("yaas-mdns")
         multicastLock?.setReferenceCounted(true)
         multicastLock?.acquire()
+
+        // Restore the SAF tree the user granted earlier so openPath can
+        // build document uris for folders inside it after a restart.
+        grantedTreeUri = getSharedPreferences("yaas_storage", MODE_PRIVATE)
+            .getString("granted_tree_uri", null)
+            ?.let {{ Uri.parse(it) }}
     }}
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {{
@@ -245,6 +255,14 @@ class MainActivity : FlutterActivity() {{
                     val path = getExternalFilesDir(null)?.absolutePath
                     result.success(path)
                 }}
+                "openPath" -> {{
+                    val path = call.argument<String>("path")
+                    if (path.isNullOrEmpty()) {{
+                        result.error("invalid_path", "Missing path argument", null)
+                    }} else {{
+                        openPath(path, result)
+                    }}
+                }}
                 else -> result.notImplemented()
             }}
         }}
@@ -262,6 +280,14 @@ class MainActivity : FlutterActivity() {{
             if (resultCode == Activity.RESULT_OK && data != null) {{
                 val treeUri = data.data
                 if (treeUri != null) {{
+                    // Remember the granted tree so openPath can build SAF
+                    // document uris for folders inside it (also across
+                    // restarts: the persistable grant outlives the process).
+                    grantedTreeUri = treeUri
+                    getSharedPreferences("yaas_storage", MODE_PRIVATE)
+                        .edit()
+                        .putString("granted_tree_uri", treeUri.toString())
+                        .apply()
                     // Persist the URI permission
                     contentResolver.takePersistableUriPermission(
                         treeUri,
@@ -298,6 +324,55 @@ class MainActivity : FlutterActivity() {{
         // For secondary storage volumes, we'd need MANAGE_EXTERNAL_STORAGE
         // which is a special permission. For now return null to fall back to URI.
         return null
+    }}
+
+    /// Opens a file or directory for the user.
+    /// Files are exposed through FileProvider (read grant attached to the
+    /// intent); directories are exposed through a SAF document uri derived
+    /// from the tree the user granted in the folder picker.
+    private fun openPath(path: String, result: MethodChannel.Result) {{
+        try {{
+            val file = File(path)
+            if (!file.exists()) {{
+                result.error("not_found", "Path does not exist: $path", null)
+                return
+            }}
+            val intent = if (file.isDirectory) {{
+                buildDirectoryIntent(file)
+            }} else {{
+                val uri = FileProvider.getUriForFile(this, FILE_PROVIDER_AUTHORITY, file)
+                Intent(Intent.ACTION_VIEW, uri).apply {{
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }}
+            }}
+            if (intent == null) {{
+                result.error("no_tree", "No granted SAF tree covers $path", null)
+                return
+            }}
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            result.success(true)
+        }} catch (e: Exception) {{
+            result.error("openPath_failed", e.message, null)
+        }}
+    }}
+
+    /// Builds an ACTION_VIEW intent for a directory inside the granted tree.
+    /// Returns null when no granted tree covers the path (the caller then
+    /// falls back to copying the path on the Dart side).
+    private fun buildDirectoryIntent(file: File): Intent? {{
+        val treeUri = grantedTreeUri
+        if (treeUri == null) return null
+        val treeRoot = getPathFromTreeUri(treeUri) ?: return null
+        val root = if (treeRoot.endsWith("/")) treeRoot else "$treeRoot/"
+        if (!file.absolutePath.startsWith(root)) return null
+        val relative = file.absolutePath.removePrefix(root)
+        val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val docId = if (relative.isEmpty()) treeDocId else "$treeDocId/$relative"
+        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+        return Intent(Intent.ACTION_VIEW, uri).apply {{
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }}
     }}
 
     override fun onDestroy() {{
