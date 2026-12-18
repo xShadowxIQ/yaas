@@ -432,8 +432,12 @@ async fn download_intervals(
                     // Black-holed initial connect: no bytes for this range's
                     // first interval after the budget -> fail loudly with the
                     // host + last error instead of retrying silently at 0%.
+                    // Only apply to the FIRST range (index 0); subsequent ranges
+                    // treat initial connect timeout as transient (CDN may drop
+                    // new connections after some data transferred).
                     if offset == start
                         && start == range.start
+                        && range.index == 0
                         && connect_started.elapsed() > INITIAL_CONNECT_BUDGET
                     {
                         let msg = format!(
