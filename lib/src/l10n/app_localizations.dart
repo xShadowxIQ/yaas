@@ -1508,6 +1508,36 @@ abstract class AppLocalizations {
   /// **'Disable ADB over Wi-Fi'**
   String get deviceDisableWirelessAdb;
 
+  /// No description provided for @connectHeadsetTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Connect headset'**
+  String get connectHeadsetTitle;
+
+  /// No description provided for @connectHeadsetHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Wireless debugging IP (e.g. 192.168.1.50)'**
+  String get connectHeadsetHint;
+
+  /// No description provided for @connectHeadsetAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Connect'**
+  String get connectHeadsetAction;
+
+  /// No description provided for @installToHeadset.
+  ///
+  /// In en, this message translates to:
+  /// **'Install to headset'**
+  String get installToHeadset;
+
+  /// No description provided for @installToHeadsetNoPathHint.
+  ///
+  /// In en, this message translates to:
+  /// **'No downloaded APK or sideload folder found'**
+  String get installToHeadsetNoPathHint;
+
   /// No description provided for @deviceStorageConnection.
   ///
   /// In en, this message translates to:

@@ -14,6 +14,56 @@ use crate::{
     task::acquire_permit_or_cancel,
 };
 
+/// How a local install path should be dispatched to the existing task kinds.
+///
+/// The Manage-tab "Install to headset" action resolves a downloaded entry /
+/// folder to one of these before sending the existing `TaskRequest`
+/// (`Task::InstallApk` or `Task::InstallLocalApp`); no new task kind is needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalInstallPlan {
+    /// Directory sideload: one `*.apk` (or an `install.txt` script) plus an
+    /// optional OBB directory named `<package_name>` → `Task::InstallLocalApp`.
+    SideloadDirectory,
+    /// Bare APK file, no OBB → `Task::InstallApk`.
+    Apk,
+    /// Path is neither an installable directory nor an APK file.
+    Invalid,
+}
+
+/// Classifies `path` the same way Dart `SideloadUtils.isDirectoryValid` /
+/// `isValidApkFile` does, without touching the device.
+pub(crate) fn plan_local_install(path: &Path) -> LocalInstallPlan {
+    if path.is_dir() {
+        if path.join("install.txt").is_file() || has_apk_entry(path) {
+            LocalInstallPlan::SideloadDirectory
+        } else {
+            LocalInstallPlan::Invalid
+        }
+    } else if path
+        .extension()
+        .is_some_and(|ext| ext.to_ascii_lowercase() == "apk")
+        && path.is_file()
+    {
+        LocalInstallPlan::Apk
+    } else {
+        LocalInstallPlan::Invalid
+    }
+}
+
+fn has_apk_entry(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                entry.path().is_file()
+                    && entry
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
+            })
+        })
+        .unwrap_or(false)
+}
+
 impl TaskManager {
     #[instrument(level = "debug", skip(self, update_progress, token, spawn_install))]
     pub(super) async fn run_install_step<'a>(
@@ -284,5 +334,52 @@ impl TaskManager {
         )
         .await
         .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{LocalInstallPlan, plan_local_install};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("yaas-install-plan-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn apk_file_plans_as_apk_install() {
+        let dir = temp_dir("apk");
+        let apk = dir.join("game.apk");
+        std::fs::write(&apk, b"apk").unwrap();
+        assert_eq!(plan_local_install(&apk), LocalInstallPlan::Apk);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sideload_directory_with_apk_or_install_script() {
+        let dir = temp_dir("sideload-apk");
+        std::fs::write(dir.join("game.apk"), b"apk").unwrap();
+        assert_eq!(plan_local_install(&dir), LocalInstallPlan::SideloadDirectory);
+
+        let script_dir = temp_dir("sideload-script");
+        std::fs::write(script_dir.join("install.txt"), b"pm install game.apk").unwrap();
+        assert_eq!(plan_local_install(&script_dir), LocalInstallPlan::SideloadDirectory);
+
+        let empty_dir = temp_dir("sideload-empty");
+        assert_eq!(plan_local_install(&empty_dir), LocalInstallPlan::Invalid);
+    }
+
+    #[test]
+    fn non_apk_file_or_missing_path_is_invalid() {
+        let dir = temp_dir("invalid");
+        let txt = dir.join("notes.txt");
+        std::fs::write(&txt, b"nope").unwrap();
+        assert_eq!(plan_local_install(&txt), LocalInstallPlan::Invalid);
+        assert_eq!(plan_local_install(&dir.join("missing.apk")), LocalInstallPlan::Invalid);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

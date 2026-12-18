@@ -814,6 +814,23 @@ class AppLocalizationsRu extends AppLocalizations {
   String get deviceDisableWirelessAdb => 'Выключить ADB по Wi-Fi';
 
   @override
+  String get connectHeadsetTitle => 'Подключить шлем';
+
+  @override
+  String get connectHeadsetHint =>
+      'IP беспроводной отладки (напр. 192.168.1.50)';
+
+  @override
+  String get connectHeadsetAction => 'Подключить';
+
+  @override
+  String get installToHeadset => 'Установить на шлем';
+
+  @override
+  String get installToHeadsetNoPathHint =>
+      'Не найдено скачанного APK или папки для установки';
+
+  @override
   String get deviceStorageConnection => 'Подключeние хранилища';
 
   @override
