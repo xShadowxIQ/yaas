@@ -191,6 +191,11 @@ class UsbAdbBridge(
     }}
 
     @Volatile private var running = true
+    /// True while the bridge still owns the USB interface and its listener.
+    val isAlive: Boolean get() = running
+    /// The loopback port the Rust side dials, or null once closed.
+    var port: Int? = null
+        private set
     private var serverSocket: ServerSocket? = null
     private var clientSocket: Socket? = null
     private var acceptThread: Thread? = null
@@ -265,12 +270,14 @@ class UsbAdbBridge(
                 onClosed()
             }}
         }}, "yaas-usb-accept").apply {{ isDaemon = true; start() }}
+        port = server.localPort
         return server.localPort
     }}
 
     fun close() {{
         if (!running) return
         running = false
+        port = null
         try {{ serverSocket?.close() }} catch (_: Exception) {{}}
         try {{ clientSocket?.close() }} catch (_: Exception) {{}}
         try {{ acceptThread?.interrupt() }} catch (_: Exception) {{}}
@@ -508,7 +515,18 @@ class MainActivity : FlutterActivity() {{
             result.error("open_failed", "Could not open/claim the ADB interface", null)
             return
         }}
-        usbBridge?.close()
+        // Reuse an already-running bridge. Re-opening used to close the socket
+        // the held Rust session was still using, so the next sync:/shell call
+        // died with "stream closed".
+        usbBridge?.let {{ existing ->
+            if (existing.isAlive) {{
+                Log.i("YaasUsbAdb", "Reusing live bridge on port ${{existing.port}}")
+                connection.close()
+                result.success(existing.port)
+                return
+            }}
+            existing.close()
+        }}
         val bridge = UsbAdbBridge(connection, epIn, epOut) {{
             Log.i("YaasUsbAdb", "bridge closed")
         }}

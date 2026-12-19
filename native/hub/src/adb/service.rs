@@ -1685,10 +1685,21 @@ impl AdbService {
                 )
             })?
             .with_context(|| format!("ADB handshake with {target} failed"))?;
-        self.in_process_devices.lock().await.insert(
-            target.clone(),
-            InProcessConnection { connection: Arc::new(Mutex::new(connection)) },
-        );
+        {
+            let mut devices = self.in_process_devices.lock().await;
+            if Self::in_process_only() && !devices.contains_key(&target) {
+                // The USB bridge closes and re-opens on every Dart reconnect,
+                // so an old entry points at a dead socket. Keep exactly one.
+                if !devices.is_empty() {
+                    debug!("Replacing previous in-process session");
+                }
+                devices.clear();
+            }
+            devices.insert(
+                target.clone(),
+                InProcessConnection { connection: Arc::new(Mutex::new(connection)) },
+            );
+        }
         info!(%target, "In-process ADB connection established");
         Ok(format!("connected to {target}"))
     }
@@ -1801,6 +1812,18 @@ impl AdbService {
     /// contributes its APK plus any OBB payloads.
     #[instrument(skip(self), err)]
     pub(crate) async fn install_path_in_process(&self, path: &Path) -> Result<String> {
+        let result = self.install_path_in_process_inner(path).await;
+        if let Err(e) = &result {
+            let text = format!("{e:#}");
+            if text.contains("stream closed") || text.contains("Broken pipe") {
+                warn!("Install hit a dead session; dropping it so the next try reconnects");
+                self.drop_all_in_process_sessions().await;
+            }
+        }
+        result
+    }
+
+    async fn install_path_in_process_inner(&self, path: &Path) -> Result<String> {
         let endpoint = self
             .in_process_endpoint()
             .await
@@ -1882,6 +1905,40 @@ impl AdbService {
         Ok(out)
     }
 
+    /// Reads the headset battery over the in-process session.
+    ///
+    /// Returns `(level, charging)`, defaulting to 0/None when the dump cannot
+    /// be parsed (Home renders 0% rather than hiding the card).
+    async fn battery_in_process(&self) -> (u8, Option<bool>) {
+        let Ok(dump) = self.shell_in_process("dumpsys battery").await else {
+            return (0, None);
+        };
+        let mut level: Option<u8> = None;
+        let mut charging: Option<bool> = None;
+        for line in dump.lines() {
+            let line = line.trim();
+            if let Some(value) = line.strip_prefix("level:") {
+                level = value.trim().parse::<u8>().ok();
+            } else if let Some(value) = line.strip_prefix("AC powered:") {
+                if value.trim() == "true" {
+                    charging = Some(true);
+                }
+            } else if let Some(value) = line.strip_prefix("USB powered:") {
+                if value.trim() == "true" {
+                    charging = Some(true);
+                }
+            } else if let Some(value) = line.strip_prefix("status:") {
+                // 2 = charging, 5 = full
+                match value.trim() {
+                    "2" | "5" => charging = Some(true),
+                    "3" | "4" => charging = Some(false),
+                    _ => {}
+                }
+            }
+        }
+        (level.unwrap_or(0), charging)
+    }
+
     /// Publishes the in-process session as a real `AdbDevice` to Dart.
     ///
     /// Android has no adb server, so `DeviceChangedEvent` never fires and every
@@ -1918,10 +1975,15 @@ impl AdbService {
         if !should_poll {
             return;
         }
-        let packages = self.installed_packages_in_process().await.unwrap_or_else(|e| {
-            debug!(error = %e, "Could not list headset packages");
-            Vec::new()
-        });
+        let packages = match self.installed_packages_in_process().await {
+            Ok(packages) => packages,
+            Err(e) => {
+                // An empty list and a failed `pm list packages` look identical
+                // in the UI, so say which one it was.
+                warn!("Could not list headset packages: {e:#}");
+                Vec::new()
+            }
+        };
 
         let signature = format!(
             "{endpoint}|{}|{}",
@@ -1939,6 +2001,8 @@ impl AdbService {
         }
         *self.last_in_process_signal.write().await = signature;
 
+        let (battery_level, is_charging) = self.battery_in_process().await;
+
         let signal_device = SignalAdbDevice {
             name: Some("Quest over USB".to_string()),
             product: "hollywood".to_string(),
@@ -1947,8 +2011,8 @@ impl AdbService {
             transport_id: String::new(),
             is_wireless: false,
             wireless_adb_enabled: Some(false),
-            battery_level: 0,
-            is_charging: None,
+            battery_level,
+            is_charging,
             controllers: Default::default(),
             space_info: Default::default(),
             installed_packages: packages,
@@ -1966,6 +2030,38 @@ impl AdbService {
     /// `current_device()` on desktop, which is an adb-server call and always
     /// None on Android. Those that reduce to a single shell line go here.
     pub(crate) async fn shell_in_process(&self, command: &str) -> Result<String> {
+        let result = self.shell_in_process_inner(command).await;
+        if let Err(e) = &result {
+            // Transport-level failures mean the held socket is gone; drop it so
+            // the next attempt reconnects rather than failing forever.
+            let text = format!("{e:#}");
+            if text.contains("stream closed") || text.contains("Broken pipe") {
+                warn!("In-process session unusable, dropping it");
+                self.drop_all_in_process_sessions().await;
+            }
+        }
+        result
+    }
+
+    /// Forgets every held in-process session (their sockets are dead).
+    pub(crate) async fn drop_all_in_process_sessions(&self) {
+        // NOTE: must not call refresh_adb_state here. This runs from the shell
+        // and install paths, which the refresh path itself calls; refreshing
+        // from inside them is unbounded async recursion (E0733).
+        let had_any = {
+            let mut devices = self.in_process_devices.lock().await;
+            let had = !devices.is_empty();
+            devices.clear();
+            had
+        };
+        if had_any {
+            *self.last_in_process_poll.lock().await = None;
+            self.last_in_process_signal.write().await.clear();
+            DeviceChangedEvent { device: None }.send_signal_to_dart();
+        }
+    }
+
+    async fn shell_in_process_inner(&self, command: &str) -> Result<String> {
         let endpoint = self
             .in_process_endpoint()
             .await
