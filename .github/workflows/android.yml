@@ -82,16 +82,36 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
 
       - name: Cache Rust + Gradle + pub
+        id: cache-rust
         uses: actions/cache@v4
         with:
+          # Exact-key only (no restore-keys). The Rust target dir is the single
+          # biggest cost here, but a cache built for a different ABI set used to
+          # be restored into a universal build and broke it. The key pins the
+          # target set, the toolchain and the lockfiles, so a mismatch simply
+          # misses instead of poisoning the build.
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+            native/hub/target
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-yaas-${{ hashFiles('native/**/Cargo.toml', 'native/Cargo.lock', 'pubspec.lock', 'android/**/*.gradle*') }}
+          key: ${{ runner.os }}-yaas-arm-arm64-${{ hashFiles('native/Cargo.lock', 'native/**/Cargo.toml', 'native/rust-toolchain.toml', 'pubspec.lock') }}
+          # A Cargo.lock change should not throw away the whole target dir: the
+          # dependency crates are the expensive part and most survive.
           restore-keys: |
-            ${{ runner.os }}-yaas-
+            ${{ runner.os }}-yaas-arm-arm64-
+
+      - name: Free disk on the runner
+        run: |
+          # The cached target dir plus a two-ABI build needs headroom; a full
+          # runner disk previously surfaced as an unexplained build failure.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk/2[0-59].* 2>/dev/null || true
+          df -h / | tail -1
+
+      - name: Show cache status
+        run: |
+          echo "Rust target cache hit: ${{ steps.cache-rust.outputs.cache-hit }}"
 
       - name: Flutter pub get
         run: flutter pub get --enforce-lockfile

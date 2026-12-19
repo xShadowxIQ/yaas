@@ -187,23 +187,32 @@ where
     /// Drains pending acknowledgements so the device's write buffer cannot fill
     /// while a pipelined push is running. Returns true if the peer closed the
     /// stream.
-    pub(crate) async fn drain_acks(&mut self, local_id: u32) -> Result<bool> {
-        for _ in 0..512 {
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(2),
+    /// Reads exactly `expected` acknowledgements.
+    ///
+    /// MUST be by count, never by a short poll timeout. `read_message` does
+    /// `read_exact(header)` then `read_exact(payload)`, so cancelling it
+    /// mid-message consumes the header and leaves the payload in the socket —
+    /// the next read then parses payload bytes as a header and the stream is
+    /// permanently desynchronised. That is exactly how the final sync verdict
+    /// went missing and the install hung at ~99%.
+    ///
+    /// The device acks one DATA frame with one OKAY, so the count is known.
+    pub(crate) async fn drain_acks(&mut self, expected: u32) -> Result<bool> {
+        for _ in 0..expected {
+            let message = match tokio::time::timeout(
+                // Generous: this must never fire mid-message in normal use.
+                std::time::Duration::from_secs(120),
                 self.read_message(),
             )
             .await
             {
-                Ok(Ok(message)) => match message.command {
-                    Command::CLSE => return Ok(true),
-                    _ => {
-                        let _ = local_id;
-                    }
-                },
-                Ok(Err(e)) => return Err(e),
-                // Nothing queued right now: the device is keeping up.
-                Err(_) => return Ok(false),
+                Ok(result) => result?,
+                Err(_) => bail!(
+                    "Timed out waiting for a stream acknowledgement (device stopped responding)"
+                ),
+            };
+            if message.command == Command::CLSE {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -386,20 +395,39 @@ where
         frame.extend_from_slice(&ID_DATA.to_be_bytes());
         frame.extend_from_slice(&(read as u32).to_le_bytes());
         frame.extend_from_slice(&chunk[..read]);
-        connection
-            .send_wrte(local_id, remote_id, frame)
-            .await?;
+        // A device that stops consuming (full /data, busy adbd) must fail the
+        // push with the byte count instead of blocking forever.
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            connection.send_wrte(local_id, remote_id, frame),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => bail!(
+                "Sync send of {path} stalled after {sent} bytes                  (the headset stopped accepting data)"
+            ),
+        }
         sent += read as u64;
         on_bytes(sent);
         frames_since_drain += 1;
         if frames_since_drain >= 32 {
-            frames_since_drain = 0;
-            if connection.drain_acks(local_id).await? {
+            if connection.drain_acks(frames_since_drain).await? {
                 bail!("Device closed the stream during sync send of {path}");
             }
+            frames_since_drain = 0;
         }
     }
 
+    if frames_since_drain > 0 {
+        if connection.drain_acks(frames_since_drain).await? {
+            bail!("Device closed the stream during sync send of {path}");
+        }
+    }
+    tracing::info!(
+        sent,
+        "All bytes sent; sending DONE and waiting for the device verdict"
+    );
     let mut done = Vec::with_capacity(8);
     done.extend_from_slice(&ID_DONE.to_be_bytes());
     done.extend_from_slice(&mtime.to_le_bytes());
@@ -410,8 +438,27 @@ where
     // The device answers with a WRTE carrying the sync status (bare 'OKAY'
     // on success, 'FAIL' + length + error string otherwise), then CLSE.
     let mut failure: Option<String> = None;
+    // The device fsyncs the pushed file before answering, which on a large APK
+    // is not instant, but it must not be unbounded — a silent hang is
+    // indistinguishable from a slow disk and leaves the task stuck forever.
+    const SYNC_VERDICT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+    let deadline = tokio::time::Instant::now();
+    let _ = deadline;
     loop {
-        let message = connection.read_message().await?;
+        let message = match tokio::time::timeout(
+            SYNC_VERDICT_TIMEOUT,
+            connection.read_message(),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => {
+                bail!(
+                    "Device did not confirm the sync send of {path} within {}s                      (pushed {sent} bytes; the headset may be out of space or busy)",
+                    SYNC_VERDICT_TIMEOUT.as_secs()
+                );
+            }
+        };
         match message.command {
             Command::WRTE => {
                 let payload = message.data.as_slice();

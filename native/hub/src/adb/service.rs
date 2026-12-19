@@ -1817,7 +1817,7 @@ impl AdbService {
             mtime,
             &mut |sent: u64| {
                 on_bytes(sent);
-                if !logged_once || sent.saturating_sub(last_log) >= 256 * 1024 * 1024 {
+                if !logged_once || sent.saturating_sub(last_log) >= 64 * 1024 * 1024 {
                     last_log = sent;
                     logged_once = true;
                     let pct = if total_bytes > 0 {
