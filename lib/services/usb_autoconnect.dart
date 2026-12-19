@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../src/bindings/bindings.dart';
@@ -15,11 +16,18 @@ import '../src/bindings/bindings.dart';
 /// Kotlin side, opens the loopback bridge over the headset's ADB interface, and
 /// hands Rust a `usb:<port>` endpoint. Once connected the normal device tracker
 /// picks the session up and the UI updates by itself.
-class UsbAutoConnect {
+class UsbAutoConnect extends ChangeNotifier {
   static const MethodChannel _channel = MethodChannel('yaas/usb');
 
-  /// Endpoint of the session this service established, if any.
+  /// Endpoint of the live in-process session (`usb:<port>`), if any.
+  ///
+  /// Android has no adb server, so `DeviceState` (fed by DeviceChangedEvent)
+  /// never reports a device. Widgets that gate on "is a device connected"
+  /// must read this instead.
   String? _endpoint;
+  String? get endpoint => _endpoint;
+
+  bool get isConnected => _endpoint != null;
   bool _connecting = false;
   bool _started = false;
   Timer? _retry;
@@ -43,7 +51,10 @@ class UsbAutoConnect {
         case 'onUsbDetached':
           _retry?.cancel();
           _retry = null;
-          _endpoint = null;
+          if (_endpoint != null) {
+            _endpoint = null;
+            notifyListeners();
+          }
         default:
       }
       return null;
@@ -92,6 +103,7 @@ class UsbAutoConnect {
 
       final endpoint = 'usb:$port';
       _endpoint = endpoint;
+      notifyListeners();
       AdbRequest(
         command: AdbCommandConnectWireless(value: endpoint),
         commandKey: 'usb-autoconnect-$port',

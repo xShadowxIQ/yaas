@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import 'package:rinf/rinf.dart';
 
 import '../../providers/device_state.dart';
+import '../../services/usb_autoconnect.dart';
 import '../../src/bindings/bindings.dart';
 import '../../src/l10n/app_localizations.dart';
 import '../../utils/sideload_utils.dart';
@@ -144,10 +145,22 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
     if (_busy) return;
     final l10n = AppLocalizations.of(context);
 
-    // In-process session (#8): install straight over the held connection.
-    if (!context.read<DeviceState>().isConnected &&
-        _inProcessConnected &&
-        _lastEndpoint != null) {
+    // In-process session (#8/#13): install straight over the held connection.
+    //
+    // On Android this is the ONLY working path: there is no adb server, so
+    // DeviceState never reports a device and the prompt-and-connect branch
+    // below would ask for an IP address that does not exist.
+    if (Platform.isAndroid) {
+      final autoConnect = context.read<UsbAutoConnect>();
+      final endpoint = _lastEndpoint ?? autoConnect.endpoint;
+      if (endpoint != null) {
+        _lastEndpoint = endpoint;
+        await _installOverInProcess(l10n);
+        return;
+      }
+    }
+
+    if (_inProcessConnected && _lastEndpoint != null) {
       await _installOverInProcess(l10n);
       return;
     }

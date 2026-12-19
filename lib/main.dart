@@ -99,6 +99,8 @@ void main() async {
     );
   }
 
+  final usbAutoConnect = UsbAutoConnect();
+
   runApp(
     MultiProvider(
       providers: [
@@ -121,6 +123,10 @@ void main() async {
               AppUpdateState(settings: context.read<SettingsState>()),
         ),
         ChangeNotifierProvider(create: (_) => LogState()),
+        // Android-only: the live in-process ADB session. DeviceState stays
+        // empty there (no adb server feeds DeviceChangedEvent), so anything
+        // gating on "a device is connected" reads this instead.
+        ChangeNotifierProvider<UsbAutoConnect>.value(value: usbAutoConnect),
       ],
       child: const SDTFScope(child: YAASApp()),
     ),
@@ -131,7 +137,6 @@ void main() async {
   // Android has no adb server to notice a plugged-in headset, so the wired
   // USB-C bridge has to be opened on purpose. Start it after the Rust signal
   // layer exists, otherwise the connect request has nowhere to go.
-  final usbAutoConnect = UsbAutoConnect();
   unawaited(usbAutoConnect.start());
 
   messages.Toast.rustSignalStream.listen((message) {

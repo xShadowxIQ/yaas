@@ -1021,7 +1021,24 @@ impl AdbService {
                 // Prefer the adb-server path (desktop); when no adb server can
                 // be reached — the Android case — fall back to the in-process
                 // transport (#8) which speaks the device protocol directly.
-                let result: Result<Option<AdbDevice>> =
+                let result: Result<Option<AdbDevice>> = if Self::in_process_only() {
+                    // No adb server exists on Android, so the server attempt
+                    // can only fail: it logged "Connection refused" and
+                    // "did not come online" for every successful USB
+                    // handshake before falling through to the same place.
+                    let in_process = async {
+                        let addr = crate::adb::transport::parse_adb_endpoint(&endpoint)?;
+                        self.in_process_connect(addr).await
+                    }
+                    .await;
+                    match in_process {
+                        Ok(_) => {
+                            info!(%endpoint, "Endpoint connected via in-process transport");
+                            Ok(None)
+                        }
+                        Err(e) => Err(e.context("In-process ADB connect failed")),
+                    }
+                } else {
                     match self.connect_wireless_endpoint(&endpoint).await {
                         Ok(device) => Ok(Some(device)),
                         Err(server_error) => {
@@ -1041,7 +1058,8 @@ impl AdbService {
                                 ))),
                             }
                         }
-                    };
+                    }
+                };
                 let success = result.is_ok();
                 AdbCommandCompletedEvent {
                     command_type: AdbCommandKind::ConnectWireless,
@@ -2497,7 +2515,16 @@ impl AdbService {
 
                     // Choose state based on presence
 
-                    if self.try_current_device().await.is_some() {
+                    if Self::in_process_only() {
+                        // A held in-process session IS the connected device on
+                        // Android: there is no adb server to select one from,
+                        // and `try_current_device()` is always None here.
+                        if devices.is_empty() {
+                            AdbState::NoDevices
+                        } else {
+                            AdbState::DeviceConnected
+                        }
+                    } else if self.try_current_device().await.is_some() {
                         AdbState::DeviceConnected
                     } else if devices.is_empty() {
                         AdbState::NoDevices
