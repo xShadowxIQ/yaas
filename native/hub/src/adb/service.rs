@@ -1866,7 +1866,11 @@ impl AdbService {
                 "version_name": "",
                 "label": package,
                 "launchable": true,
-                "vr": false,
+                // The Manage tab opens on the VR filter (vr && !system &&
+                // launchable). Everything a headset user sideloads is VR
+                // content, and reporting false here leaves the default tab
+                // empty even though the packages were listed successfully.
+                "vr": true,
                 "size": {"app": 0, "data": 0, "cache": 0},
             });
             match serde_json::from_value::<InstalledPackage>(value) {
