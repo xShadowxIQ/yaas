@@ -654,6 +654,35 @@ impl AdbService {
 
         let result = match command.clone() {
             AdbCommand::LaunchApp(package_name) => {
+                if Self::in_process_only() {
+                    let result = async {
+                        let package = PackageName::parse(&package_name)?;
+                        // `monkey` launches the launcher activity without
+                        // needing to know the component name.
+                        self.shell_in_process(&format!(
+                            "monkey -p {} -c android.intent.category.LAUNCHER 1",
+                            package.as_str()
+                        ))
+                        .await?;
+                        Ok::<_, anyhow::Error>(())
+                    }
+                    .await;
+                    AdbCommandCompletedEvent {
+                        command_type: AdbCommandKind::LaunchApp,
+                        command_key: key.clone(),
+                        success: result.is_ok(),
+                    }
+                    .send_signal_to_dart();
+                    if let Err(e) = &result {
+                        send_toast(
+                            "Launch Failed".to_string(),
+                            format!("{e:#}"),
+                            true,
+                            None,
+                        );
+                    }
+                    return result.context(format!("Failed to launch {package_name}"));
+                }
                 let device = self.current_device().await?;
                 let package = PackageName::parse(&package_name)?;
                 let result = device.launch(&package).await;
@@ -753,6 +782,25 @@ impl AdbService {
             }
 
             AdbCommand::ForceStopApp(package_name) => {
+                if Self::in_process_only() {
+                    let result = async {
+                        let package = PackageName::parse(&package_name)?;
+                        self.shell_in_process(&format!("am force-stop {}", package.as_str()))
+                            .await?;
+                        Ok::<_, anyhow::Error>(())
+                    }
+                    .await;
+                    AdbCommandCompletedEvent {
+                        command_type: AdbCommandKind::ForceStopApp,
+                        command_key: key.clone(),
+                        success: result.is_ok(),
+                    }
+                    .send_signal_to_dart();
+                    if let Err(e) = &result {
+                        send_toast("Stop Failed".to_string(), format!("{e:#}"), true, None);
+                    }
+                    return result.context(format!("Failed to force stop {package_name}"));
+                }
                 let device = self.current_device().await?;
                 let package = PackageName::parse(&package_name)?;
                 let result = device.force_stop(&package).await;
@@ -775,6 +823,13 @@ impl AdbService {
 
             AdbCommand::UninstallPackage { package_name, skip_backup } => {
                 let result = async {
+                    if Self::in_process_only() {
+                        // No server-side backup is possible without an adb
+                        // server; uninstall directly.
+                        let package = PackageName::parse(&package_name)?;
+                        self.uninstall_in_process(package.as_str()).await?;
+                        return Ok(());
+                    }
                     let device = self.current_device().await?;
                     let package = PackageName::parse(&package_name)?;
                     let token = self.cancel_token.read().await.clone();
@@ -799,6 +854,16 @@ impl AdbService {
             }
 
             AdbCommand::RefreshDevice => {
+                if Self::in_process_only() {
+                    self.refresh_adb_state().await;
+                    AdbCommandCompletedEvent {
+                        command_type: AdbCommandKind::RefreshDevice,
+                        command_key: key.clone(),
+                        success: true,
+                    }
+                    .send_signal_to_dart();
+                    return Ok(());
+                }
                 let result = self.refresh_device().await;
                 AdbCommandCompletedEvent {
                     command_type: AdbCommandKind::RefreshDevice,
@@ -816,6 +881,16 @@ impl AdbService {
             }
 
             AdbCommand::RefreshPackages => {
+                if Self::in_process_only() {
+                    self.refresh_adb_state().await;
+                    AdbCommandCompletedEvent {
+                        command_type: AdbCommandKind::RefreshPackages,
+                        command_key: key.clone(),
+                        success: true,
+                    }
+                    .send_signal_to_dart();
+                    return Ok(());
+                }
                 let result = self.refresh_current_device(DeviceRefreshComponents::PACKAGES).await;
                 AdbCommandCompletedEvent {
                     command_type: AdbCommandKind::RefreshPackages,
@@ -834,6 +909,28 @@ impl AdbService {
 
             // Power and device actions (parameterized)
             AdbCommand::Reboot(mode) => {
+                if Self::in_process_only() {
+                    use crate::models::signals::adb::command::RebootMode;
+                    let cmd = match mode {
+                        RebootMode::Normal => "reboot",
+                        RebootMode::Recovery => "reboot recovery",
+                        RebootMode::Bootloader | RebootMode::Fastboot => "reboot bootloader",
+                        RebootMode::PowerOff => "reboot -p",
+                    };
+                    // The headset drops the link as it reboots, so a transport
+                    // error here still means the command landed.
+                    let result = self.shell_in_process(cmd).await;
+                    self.in_process_devices.lock().await.clear();
+                    AdbCommandCompletedEvent {
+                        command_type: AdbCommandKind::Reboot,
+                        command_key: key.clone(),
+                        success: true,
+                    }
+                    .send_signal_to_dart();
+                    let _ = result;
+                    self.refresh_adb_state().await;
+                    return Ok(());
+                }
                 let device = self.current_device().await?;
                 let result = device.reboot_with_mode(mode).await;
                 AdbCommandCompletedEvent {
@@ -927,6 +1024,24 @@ impl AdbService {
             }
 
             AdbCommand::GetBatteryDump => {
+                if Self::in_process_only() {
+                    match self.shell_in_process("dumpsys battery").await {
+                        Ok(dump) => {
+                            BatteryDumpResponse { command_key: key.clone(), dump }
+                                .send_signal_to_dart();
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            send_toast(
+                                "Battery Dump Failed".to_string(),
+                                format!("{e:#}"),
+                                true,
+                                None,
+                            );
+                            return Err(e.context("Failed to get battery dump"));
+                        }
+                    }
+                }
                 let device = self.current_device().await?;
                 match device.battery_dump().await {
                     Ok(dump) => {
@@ -1716,6 +1831,33 @@ impl AdbService {
             }
         }
         Ok(result)
+    }
+
+    /// Runs one shell command over the held in-process session.
+    ///
+    /// Device commands (launch, force-stop, reboot, battery, ...) all resolve
+    /// `current_device()` on desktop, which is an adb-server call and always
+    /// None on Android. Those that reduce to a single shell line go here.
+    pub(crate) async fn shell_in_process(&self, command: &str) -> Result<String> {
+        let endpoint = self
+            .in_process_endpoint()
+            .await
+            .ok_or_else(|| anyhow!("No ADB session held; connect the headset first"))?;
+        let addr = crate::adb::transport::parse_adb_endpoint(&endpoint)?;
+        let target = adb_target(addr);
+        let connection = {
+            let devices = self.in_process_devices.lock().await;
+            devices
+                .get(&target)
+                .cloned()
+                .ok_or_else(|| anyhow!("Not connected to {target}"))?
+        };
+        let mut connection = connection.connection.lock().await;
+        let output = connection
+            .shell(command)
+            .await
+            .with_context(|| format!("Failed to run `{command}` on headset"))?;
+        Ok(String::from_utf8_lossy(&output).trim().to_string())
     }
 
     /// Uninstalls a package over the held in-process session.
