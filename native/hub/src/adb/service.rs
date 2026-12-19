@@ -40,7 +40,9 @@ use super::transport::{AdbTransport, adb_target};
 use crate::{
     adb::device::{BackupOptions, ReinstallPolicy, SideloadProgress},
     models::{
-        ConnectionKind, InstalledPackage, Settings,
+        ConnectionKind, InstalledPackage, SPACE_INFO_COMMAND, Settings, SpaceInfo,
+        vendor::quest_controller::{CONTROLLER_INFO_COMMAND_DUMPSYS, CONTROLLER_INFO_COMMAND_JSON,
+            HeadsetControllersInfo},
         signals::{
             adb::{
                 command::*,
@@ -1905,6 +1907,36 @@ impl AdbService {
         Ok(out)
     }
 
+    /// Reads controller battery/connection state over the in-process session.
+    ///
+    /// `rstest` is the structured source (Meta's own tool); headsets without it
+    /// fall back to the OVRRemoteService dumpsys the desktop path uses.
+    async fn controllers_in_process(&self) -> HeadsetControllersInfo {
+        if let Ok(json) = self.shell_in_process(CONTROLLER_INFO_COMMAND_JSON).await {
+            if let Ok(parsed) = HeadsetControllersInfo::from_rstest_json(&json) {
+                return parsed;
+            }
+        }
+        match self.shell_in_process(CONTROLLER_INFO_COMMAND_DUMPSYS).await {
+            Ok(dump) => HeadsetControllersInfo::from_dumpsys(&dump),
+            Err(e) => {
+                debug!("Controller query unavailable: {e:#}");
+                HeadsetControllersInfo::default()
+            }
+        }
+    }
+
+    /// Reads headset storage over the in-process session.
+    async fn space_in_process(&self) -> SpaceInfo {
+        match self.shell_in_process(SPACE_INFO_COMMAND).await {
+            Ok(output) => SpaceInfo::from_stat_output(&output).unwrap_or_default(),
+            Err(e) => {
+                debug!("Space query unavailable: {e:#}");
+                SpaceInfo::default()
+            }
+        }
+    }
+
     /// Reads the headset battery over the in-process session.
     ///
     /// Returns `(level, charging)`, defaulting to 0/None when the dump cannot
@@ -2002,6 +2034,8 @@ impl AdbService {
         *self.last_in_process_signal.write().await = signature;
 
         let (battery_level, is_charging) = self.battery_in_process().await;
+        let controllers = self.controllers_in_process().await;
+        let space_info = self.space_in_process().await;
 
         let signal_device = SignalAdbDevice {
             name: Some("Quest over USB".to_string()),
@@ -2013,8 +2047,8 @@ impl AdbService {
             wireless_adb_enabled: Some(false),
             battery_level,
             is_charging,
-            controllers: Default::default(),
-            space_info: Default::default(),
+            controllers,
+            space_info,
             installed_packages: packages,
             guardian_paused: None,
             proximity_disabled: None,
