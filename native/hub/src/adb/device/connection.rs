@@ -10,6 +10,7 @@
 //! scope: Quest dev mode exposes the classic port 5555 directly.
 
 use anyhow::{Result, anyhow, bail, ensure, Context as _};
+use tracing::debug;
 
 use super::super::auth::AdbKey;
 use super::super::protocol::{
@@ -111,19 +112,35 @@ where
             service.as_bytes().to_vec(),
         ))
         .await?;
-        let reply = self.read_message().await?;
-        match reply.command {
-            Command::OKAY => {
-                ensure!(
-                    reply.arg1 == local_id,
-                    "ADB OPEN acknowledged wrong stream (arg1 {} != {local_id})",
-                    reply.arg1
-                );
-                Ok((local_id, reply.arg0))
+        // Read until THIS stream is acknowledged. A single bad interaction
+        // (an earlier shell that ended without draining, a status probe that
+        // timed out) leaves frames for other streams in the pipe; consuming
+        // one message blindly then aborted every later command with
+        // "OPEN acknowledged wrong stream", which is what killed installs.
+        for _ in 0..32 {
+            let reply = self.read_message().await?;
+            match reply.command {
+                Command::OKAY if reply.arg1 == local_id => {
+                    return Ok((local_id, reply.arg0));
+                }
+                Command::CLSE if reply.arg1 == local_id => {
+                    return Err(anyhow!("ADB refused `{service}`: stream closed"));
+                }
+                other => {
+                    // Belongs to a stream we no longer care about.
+                    debug!(
+                        discarded = %other,
+                        discarded_arg0 = reply.arg0,
+                        discarded_arg1 = reply.arg1,
+                        wanted = local_id,
+                        "Discarding stale ADB frame while opening a stream"
+                    );
+                }
             }
-            Command::CLSE => Err(anyhow!("ADB refused `{service}`: stream closed")),
-            other => Err(anyhow!("Unexpected {other} opening `{service}`")),
         }
+        Err(anyhow!(
+            "ADB never acknowledged `{service}` on stream {local_id} (32 stale frames)"
+        ))
     }
 
     /// Sends stream data in peer-sized `WRTE` frames, waiting for each OKAY.

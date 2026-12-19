@@ -125,6 +125,12 @@ class SideloadUtils {
     }
 
     final available = spaceInfo.available.toInt();
+    // 0 means the space query failed (the device reports unknown), not that the
+    // headset is full. Blocking on it refused every install with a bogus
+    // "disk space is low" prompt while the values were simply unavailable.
+    if (available <= 0) {
+      return true;
+    }
     final remainingAfterInstall = available - sizeBytes;
 
     if (remainingAfterInstall >= _lowSpaceThresholdBytes) {
