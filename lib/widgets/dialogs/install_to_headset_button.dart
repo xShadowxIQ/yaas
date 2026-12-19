@@ -194,19 +194,14 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
     });
     try {
       final devices = await channel.invokeListMethod<Map<dynamic, dynamic>>(
-        'listUsbDevices',
+        'describeUsbDevices',
       );
-      final adb = (devices ?? const [])
-          .where((d) => d['hasAdb'] == true)
-          .toList(growable: false);
+      final all = (devices ?? const <Map<dynamic, dynamic>>[]);
+      final adb = all.where((d) => d['hasAdb'] == true).toList(growable: false);
       if (adb.isEmpty) {
         if (!mounted) return;
         setState(() => _busy = false);
-        _showDialog(
-          'No headset found on USB',
-          'Plug the headset in with a data-capable USB-C cable and enable '
-          'Developer Mode + USB debugging inside the headset, then try again.',
-        );
+        _showDialog('No headset found on USB', _describeUsbFailure(all));
         return;
       }
       final port = await channel.invokeMethod<int>('openUsbAdb', {
@@ -236,6 +231,58 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
       setState(() => _busy = false);
       _showDialog('USB connection failed', '$e');
     }
+  }
+
+  /// Turns the USB inventory into an explanation the user can act on.
+  ///
+  /// "Detected by other sideloaders but not here" is almost always one of:
+  /// the device has a usable interface but no permission grant yet, the
+  /// device exposes no vendor-specific bulk pair (so it is not in ADB mode),
+  /// or Android has not enumerated it at all.
+  String _describeUsbFailure(List<Map<dynamic, dynamic>> devices) {
+    if (devices.isEmpty) {
+      return 'Android reports no USB devices at all.\n\n'
+          'This is the system not seeing the headset, not the app: use a '
+          'data-capable cable (some USB-C cables are charge-only), plug '
+          'directly into the phone without a hub or adapter, and check that '
+          'USB debugging is enabled inside the headset.';
+    }
+    final buffer = StringBuffer();
+    buffer.writeln(
+      'Android sees ${devices.length} USB device(s) but none exposes an ADB '
+      'interface:',
+    );
+    for (final d in devices) {
+      final vid = (d['vendorId'] as int?)?.toRadixString(16).padLeft(4, '0');
+      final pid = (d['productId'] as int?)?.toRadixString(16).padLeft(4, '0');
+      buffer.writeln(
+        '\n• ${d['deviceName']}  vid:0x$vid pid:0x$pid  '
+        'interfaces:${d['interfaceCount']}  '
+        'granted:${d['hasPermission']}',
+      );
+      final interfaces = d['interfaces'];
+      if (interfaces is List) {
+        for (final raw in interfaces) {
+          if (raw is! Map) continue;
+          final cls = (raw['class'] as int?)?.toRadixString(16).padLeft(2, '0');
+          final sub =
+              (raw['subclass'] as int?)?.toRadixString(16).padLeft(2, '0');
+          final proto =
+              (raw['protocol'] as int?)?.toRadixString(16).padLeft(2, '0');
+          buffer.writeln(
+            '     iface ${raw['index']}: class:0x$cls sub:0x$sub '
+            'proto:0x$proto bulk:${raw['bulkInOut']}',
+          );
+        }
+      }
+    }
+    buffer.writeln(
+      '\nAn ADB interface is class 0xff / subclass 0x42 / protocol 0x01 with '
+      'a bulk IN+OUT pair. If yours shows different values, the headset is '
+      'not in debug mode — enable Developer Mode and USB debugging inside '
+      'the headset, then reconnect the cable.',
+    );
+    return buffer.toString();
   }
 
   void _showDialog(String title, String body) {

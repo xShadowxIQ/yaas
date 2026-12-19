@@ -27,6 +27,7 @@ import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
@@ -356,26 +357,79 @@ class MainActivity : FlutterActivity() {{
         }}
     }}
 
-    /// Finds the ADB interface on a USB device: class 0xFF (vendor),
-    /// subclass 0x42, protocol 0x01 — what Android/Quest expose for adb.
+    /// Collects the bulk IN/OUT pair of one interface, or null if it has none.
+    private fun bulkPairOf(intf: UsbInterface): Pair<UsbEndpoint, UsbEndpoint>? {{
+        var epIn: UsbEndpoint? = null
+        var epOut: UsbEndpoint? = null
+        for (e in 0 until intf.endpointCount) {{
+            val ep = intf.getEndpoint(e)
+            if (ep.type != UsbConstants.USB_ENDPOINT_XFER_BULK) continue
+            if (ep.direction == UsbConstants.USB_DIR_IN) epIn = ep else epOut = ep
+        }}
+        val i = epIn
+        val o = epOut
+        return if (i != null && o != null) Pair(i, o) else null
+    }}
+
+    /// Finds the ADB interface on a USB device.
+    ///
+    /// The canonical ADB descriptor is class 0xFF (vendor), subclass 0x42,
+    /// protocol 0x01. Some devices (and some host stacks) expose the same
+    /// endpoints under a different vendor-specific triple, so fall back to
+    /// "vendor-specific interface that carries a bulk IN/OUT pair" before
+    /// giving up — an exact-only match silently ignores real hardware.
     private fun findAdbInterface(device: UsbDevice): Triple<Int, UsbEndpoint, UsbEndpoint>? {{
+        // Pass 1: the canonical ADB triple.
         for (i in 0 until device.interfaceCount) {{
             val intf = device.getInterface(i)
             if (intf.interfaceClass == UsbConstants.USB_CLASS_VENDOR_SPEC &&
                 intf.interfaceSubclass == 0x42 &&
                 intf.interfaceProtocol == 0x01
             ) {{
-                var epIn: UsbEndpoint? = null
-                var epOut: UsbEndpoint? = null
-                for (e in 0 until intf.endpointCount) {{
-                    val ep = intf.getEndpoint(e)
-                    if (ep.type != UsbConstants.USB_ENDPOINT_XFER_BULK) continue
-                    if (ep.direction == UsbConstants.USB_DIR_IN) epIn = ep else epOut = ep
-                }}
-                if (epIn != null && epOut != null) return Triple(i, epIn, epOut)
+                val pair = bulkPairOf(intf) ?: continue
+                return Triple(i, pair.first, pair.second)
             }}
         }}
+        // Pass 2: any vendor-specific interface with a bulk IN/OUT pair.
+        for (i in 0 until device.interfaceCount) {{
+            val intf = device.getInterface(i)
+            if (intf.interfaceClass != UsbConstants.USB_CLASS_VENDOR_SPEC) continue
+            val pair = bulkPairOf(intf) ?: continue
+            Log.i(TAG, "ADB interface matched on fallback: " +
+                "subclass=0x${{intf.interfaceSubclass.toString(16)}} " +
+                "protocol=0x${{intf.interfaceProtocol.toString(16)}}")
+            return Triple(i, pair.first, pair.second)
+        }}
         return null
+    }}
+
+    /// Human-readable dump of every attached USB device and its interfaces.
+    /// Returned to Dart so a "no headset" result explains WHY: device absent,
+    /// device present without a usable interface, or interface but no grant.
+    private fun describeUsbDevices(): List<Map<String, Any?>> {{
+        val usbManager = applicationContext.getSystemService(Context.USB_SERVICE) as UsbManager
+        return usbManager.deviceList.values.map {{ d ->
+            val interfaces = (0 until d.interfaceCount).map {{ i ->
+                val intf = d.getInterface(i)
+                val pair = bulkPairOf(intf)
+                mapOf(
+                    "index" to i,
+                    "class" to intf.interfaceClass,
+                    "subclass" to intf.interfaceSubclass,
+                    "protocol" to intf.interfaceProtocol,
+                    "bulkInOut" to (pair != null),
+                )
+            }}
+            mapOf(
+                "deviceName" to d.deviceName,
+                "vendorId" to d.vendorId,
+                "productId" to d.productId,
+                "interfaceCount" to d.interfaceCount,
+                "hasPermission" to usbManager.hasPermission(d),
+                "hasAdb" to (findAdbInterface(d) != null),
+                "interfaces" to interfaces,
+            )
+        }}
     }}
 
     /// Opens the wired headset and starts the USB<->TCP bridge.
@@ -544,6 +598,9 @@ class MainActivity : FlutterActivity() {{
                     val usbManager = applicationContext.getSystemService(Context.USB_SERVICE) as UsbManager
                     val device = usbManager.deviceList.values.firstOrNull {{ it.deviceName == name }}
                     openUsbAdb(device, result)
+                }}
+                "describeUsbDevices" -> {{
+                    result.success(describeUsbDevices())
                 }}
                 "closeUsbAdb" -> {{
                     usbBridge?.close()
