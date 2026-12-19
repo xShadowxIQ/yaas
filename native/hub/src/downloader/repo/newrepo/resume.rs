@@ -926,6 +926,20 @@ async fn staged_progress_loop(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn progress_bytes_counts_completed_and_in_flight() {
+        let tracker = PartialTracker {
+            state: Arc::new(Mutex::new(PartialState {
+                completed: vec![(0, 99), (200, 299)],
+                in_flight: vec![(400, 799, 50), (800, 1199, 0)],
+            })),
+            state_path: PathBuf::from("/tmp/yaas-test-progress.state"),
+            last_in_flight_save: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+        };
+        // Completed ranges: 100 + 100 bytes; in-flight offsets: 50 + 0.
+        assert_eq!(tracker.progress_bytes().await, 250);
+    }
+
     #[test]
     fn missing_within_splits_gaps() {
         let state = PartialState {

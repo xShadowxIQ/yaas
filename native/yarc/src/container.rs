@@ -1405,6 +1405,44 @@ mod tests {
         Ok(())
     }
 
+    /// A large (64 MiB) entry — the OBB-scale case — must survive the full
+    /// extract path: chunked decryption, the duplex pipe into the tar
+    /// unpacker, and (on Android) the permission-lenient unpack. Guards
+    /// against framing dropping bytes on big payloads; the all-zero content
+    /// keeps the test cheap while the size check still catches truncation.
+    #[tokio::test]
+    async fn large_obb_entry_extracts_with_exact_size_and_content() -> io::Result<()> {
+        const OBB_SIZE: usize = 64 * 1024 * 1024;
+        let root = unique_test_path("yarc-large-obb-extract");
+        let source = root.join("source");
+        fs::create_dir_all(&source).await?;
+
+        let obb = vec![0_u8; OBB_SIZE];
+        fs::write(source.join("main.1.com.example.obb"), &obb).await?;
+
+        let writer = YarcWriter::new([42; 32], 22);
+        let yarc = writer.archive_directory(&source, Vec::new()).await?;
+
+        let target = root.join("extracted");
+        let reader = YarcReader::new([42; 32]);
+        reader
+            .extract_to_directory(std::io::Cursor::new(yarc.out), &target)
+            .await?;
+
+        let extracted = target.join("main.1.com.example.obb");
+        let metadata = fs::metadata(&extracted).await?;
+        assert_eq!(metadata.len() as usize, OBB_SIZE);
+
+        let mut extracted_bytes = Vec::with_capacity(OBB_SIZE);
+        let mut file = fs::File::open(&extracted).await?;
+        file.read_to_end(&mut extracted_bytes).await?;
+        assert_eq!(extracted_bytes.len(), OBB_SIZE);
+        assert!(extracted_bytes.iter().all(|&byte| byte == 0));
+
+        let _ = fs::remove_dir_all(&root).await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn compressed_directory_archive_preserves_plaintext_summary() -> io::Result<()> {
         let root = unique_test_path("yarc-compressed-directory-summary");
