@@ -1794,19 +1794,55 @@ impl AdbService {
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_secs() as u32)
             .unwrap_or(0);
-        debug!(%target, path = %apk_path.display(), "Pushing APK via in-process sync");
+        let total_bytes = apk
+            .metadata()
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        info!(
+            %target,
+            path = %apk_path.display(),
+            bytes = total_bytes,
+            "Starting in-process APK push"
+        );
+        // The UI can only show a bar; the on-device log is what the user can
+        // actually read while a multi-gigabyte transfer runs, so narrate it.
+        let mut last_log = 0_u64;
+        let mut logged_once = false;
         sync_send_from_progress(
             &mut *connection,
             remote_path,
             &mut apk,
             0o644,
             mtime,
-            &mut *on_bytes,
+            &mut |sent: u64| {
+                on_bytes(sent);
+                if !logged_once || sent.saturating_sub(last_log) >= 256 * 1024 * 1024 {
+                    last_log = sent;
+                    logged_once = true;
+                    let pct = if total_bytes > 0 {
+                        (sent as f64 / total_bytes as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    info!(
+                        %target,
+                        pushed = sent,
+                        total = total_bytes,
+                        percent = format!("{pct:.1}"),
+                        "APK push progress"
+                    );
+                }
+            },
         )
         .await
         .with_context(|| format!("Failed to push {} to {target}", apk_path.display()))?;
 
-        debug!(%target, "Running pm install");
+        if total_bytes > 0 {
+            info!(%target, pushed = total_bytes, "APK push complete");
+        }
+
+        info!(%target, "APK pushed; running pm install");
         let output = connection
             .shell(&format!("pm install -r {remote_path}"))
             .await
@@ -1818,6 +1854,7 @@ impl AdbService {
             bail!("Headset install failed: {output_text}");
         }
         let _ = connection.shell(&format!("rm -f {remote_path}")).await;
+        info!(%target, "Headset install succeeded");
         Ok(output_text)
     }
 
