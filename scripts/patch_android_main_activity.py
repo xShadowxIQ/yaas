@@ -241,8 +241,12 @@ class UsbAdbBridge(
                 // Socket -> device (bulk OUT).
                 // Write in chunks of at most maxPacket so bulkTransfer does not
                 // reject an oversized buffer on low-speed endpoints.
-                val maxPacket = if (epOut.maxPacketSize > 0) epOut.maxPacketSize else 16384
-                val chunk = minOf(maxPacket, 16384)
+                // Batch up to 16 KiB per bulkTransfer. Writing exactly one
+                // maxPacketSize per call (the previous behaviour) meant every
+                // transfer ended on a packet boundary, which leaves a bulk OUT
+                // read waiting for a terminating short packet; the adb daemon
+                // then stalls or drops the stream.
+                val chunk = 16 * 1024
                 val outBuf = ByteArray(chunk)
                 while (running) {{
                     val n = try {{
@@ -255,7 +259,7 @@ class UsbAdbBridge(
                     var offset = 0
                     while (offset < n && running) {{
                         val len = minOf(chunk, n - offset)
-                        val written = connection.bulkTransfer(epOut, outBuf, offset, len, 500)
+                        val written = connection.bulkTransfer(epOut, outBuf, offset, len, 2000)
                         if (written <= 0) {{
                             Log.w(TAG, "bulk OUT short write ($written)")
                             break

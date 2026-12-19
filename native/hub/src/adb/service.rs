@@ -1259,6 +1259,51 @@ impl AdbService {
             }
 
             AdbCommand::EnableWirelessAdb => {
+                // Android: `device.enable_wireless_adb()` goes through the adb
+                // server and cannot run here. Bind adbd to 5555 over the held
+                // USB session instead, which is the same thing `adb tcpip 5555`
+                // does on a desktop.
+                if Self::in_process_only() {
+                    let result = async {
+                        self.shell_in_process("setprop service.adb.tcp.port 5555").await?;
+                        // Persist across adbd restarts where the platform allows it.
+                        let _ = self
+                            .shell_in_process("setprop persist.adb.tcp.port 5555")
+                            .await;
+                        // adbd must restart for the new port to take effect.
+                        let _ = self.shell_in_process("stop adbd").await;
+                        let _ = self.shell_in_process("start adbd").await;
+                        Ok::<_, anyhow::Error>(())
+                    }
+                    .await;
+                    AdbCommandCompletedEvent {
+                        command_type: AdbCommandKind::WirelessAdbEnable,
+                        command_key: key.clone(),
+                        success: result.is_ok(),
+                    }
+                    .send_signal_to_dart();
+                    match result {
+                        Ok(()) => {
+                            Toast::send(
+                                "Wireless ADB enabled".to_string(),
+                                "Enter the headset's Wi-Fi IP to connect over the network"
+                                    .to_string(),
+                                false,
+                                Some(Duration::from_secs(5)),
+                            );
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            Toast::send(
+                                "Enable Wireless ADB failed".to_string(),
+                                format!("{e:#}"),
+                                true,
+                                None,
+                            );
+                            return Err(e.context("Failed to enable wireless ADB"));
+                        }
+                    }
+                }
                 let result = async {
                     let device = self.current_device().await?;
                     let addr = device.enable_wireless_adb().await?;
@@ -1814,11 +1859,17 @@ impl AdbService {
     /// contributes its APK plus any OBB payloads.
     #[instrument(skip(self), err)]
     pub(crate) async fn install_path_in_process(&self, path: &Path) -> Result<String> {
-        let result = self.install_path_in_process_inner(path).await;
+        let mut result = self.install_path_in_process_inner(path).await;
         if let Err(e) = &result {
-            let text = format!("{e:#}");
-            if text.contains("stream closed") || text.contains("Broken pipe") {
-                warn!("Install hit a dead session; dropping it so the next try reconnects");
+            if Self::is_transport_error(e) {
+                warn!("Install hit a transport error; retrying once");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                result = self.install_path_in_process_inner(path).await;
+            }
+        }
+        if let Err(e) = &result {
+            if Self::is_transport_error(e) {
+                warn!("Install still failing; dropping the session so the next try reconnects");
                 self.drop_all_in_process_sessions().await;
             }
         }
@@ -1869,7 +1920,7 @@ impl AdbService {
 
     /// Lists third-party packages on the headset over the in-process session.
     async fn installed_packages_in_process(&self) -> Result<Vec<InstalledPackage>> {
-        let raw = self.shell_in_process("pm list packages -3").await?;
+        let raw = self.shell_for_status("pm list packages -3").await?;
         let mut out = Vec::new();
         for line in raw.lines() {
             let Some(package) = line.trim().strip_prefix("package:") else {
@@ -1912,12 +1963,12 @@ impl AdbService {
     /// `rstest` is the structured source (Meta's own tool); headsets without it
     /// fall back to the OVRRemoteService dumpsys the desktop path uses.
     async fn controllers_in_process(&self) -> HeadsetControllersInfo {
-        if let Ok(json) = self.shell_in_process(CONTROLLER_INFO_COMMAND_JSON).await {
+        if let Ok(json) = self.shell_for_status(CONTROLLER_INFO_COMMAND_JSON).await {
             if let Ok(parsed) = HeadsetControllersInfo::from_rstest_json(&json) {
                 return parsed;
             }
         }
-        match self.shell_in_process(CONTROLLER_INFO_COMMAND_DUMPSYS).await {
+        match self.shell_for_status(CONTROLLER_INFO_COMMAND_DUMPSYS).await {
             Ok(dump) => HeadsetControllersInfo::from_dumpsys(&dump),
             Err(e) => {
                 debug!("Controller query unavailable: {e:#}");
@@ -1928,7 +1979,7 @@ impl AdbService {
 
     /// Reads headset storage over the in-process session.
     async fn space_in_process(&self) -> SpaceInfo {
-        match self.shell_in_process(SPACE_INFO_COMMAND).await {
+        match self.shell_for_status(SPACE_INFO_COMMAND).await {
             Ok(output) => SpaceInfo::from_stat_output(&output).unwrap_or_default(),
             Err(e) => {
                 debug!("Space query unavailable: {e:#}");
@@ -1942,7 +1993,7 @@ impl AdbService {
     /// Returns `(level, charging)`, defaulting to 0/None when the dump cannot
     /// be parsed (Home renders 0% rather than hiding the card).
     async fn battery_in_process(&self) -> (u8, Option<bool>) {
-        let Ok(dump) = self.shell_in_process("dumpsys battery").await else {
+        let Ok(dump) = self.shell_for_status("dumpsys battery").await else {
             return (0, None);
         };
         let mut level: Option<u8> = None;
@@ -2064,17 +2115,42 @@ impl AdbService {
     /// `current_device()` on desktop, which is an adb-server call and always
     /// None on Android. Those that reduce to a single shell line go here.
     pub(crate) async fn shell_in_process(&self, command: &str) -> Result<String> {
-        let result = self.shell_in_process_inner(command).await;
+        let result = self.shell_maybe_retry(command).await;
         if let Err(e) = &result {
             // Transport-level failures mean the held socket is gone; drop it so
             // the next attempt reconnects rather than failing forever.
-            let text = format!("{e:#}");
-            if text.contains("stream closed") || text.contains("Broken pipe") {
+            if Self::is_transport_error(e) {
                 warn!("In-process session unusable, dropping it");
                 self.drop_all_in_process_sessions().await;
             }
         }
         result
+    }
+
+    /// Status polling must never tear down a session: the adb daemon can refuse
+    /// the very first service request straight after the handshake, and losing
+    /// the session over that left installs reporting "No ADB session held".
+    async fn shell_for_status(&self, command: &str) -> Result<String> {
+        self.shell_maybe_retry(command).await
+    }
+
+    fn is_transport_error(e: &anyhow::Error) -> bool {
+        let text = format!("{e:#}");
+        text.contains("stream closed") || text.contains("Broken pipe")
+    }
+
+    /// Runs a shell command, retrying once on a transport error.
+    ///
+    /// The first `shell:` right after CNXN is frequently refused while adbd
+    /// finishes wiring the device up, then succeeds a moment later.
+    async fn shell_maybe_retry(&self, command: &str) -> Result<String> {
+        match self.shell_in_process_inner(command).await {
+            Err(e) if Self::is_transport_error(&e) => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                self.shell_in_process_inner(command).await
+            }
+            other => other,
+        }
     }
 
     /// Forgets every held in-process session (their sockets are dead).

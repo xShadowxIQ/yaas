@@ -186,6 +186,15 @@ class _WirelessAdbToggleState extends State<_WirelessAdbToggle> {
       ).sendSignalToRust();
       return;
     }
+    // Android: bind adbd to 5555 over the USB session first — this is what
+    // `adb tcpip 5555` does on a desktop, and it is the only way to get
+    // wireless working without a PC. Then ask for the Wi-Fi IP to connect to.
+    if (Platform.isAndroid) {
+      AdbRequest(
+        command: const AdbCommandEnableWirelessAdb(),
+        commandKey: '$_commandKey-enable',
+      ).sendSignalToRust();
+    }
     // Enabling needs a Wi-Fi IP; on Android we enter it ourselves instead of
     // shelling out to `ip route` on the device.
     _promptAndConnectWireless();
