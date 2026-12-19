@@ -87,7 +87,6 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            native/hub/target
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: ${{ runner.os }}-yaas-${{ hashFiles('native/**/Cargo.toml', 'native/Cargo.lock', 'pubspec.lock', 'android/**/*.gradle*') }}
@@ -296,13 +295,21 @@ jobs:
               flutter build apk --release --build-number="$CODE" || return 1
             }
           fi
-          for attempt in 1 2 3 4 5 6; do
-            if build_apks; then
+          for attempt in 1 2 3; do
+            if build_apks 2>&1 | tee /tmp/build-$attempt.log; then
               echo "APK build succeeded on attempt $attempt"
               break
             fi
-            if [ "$attempt" = "6" ]; then
-              echo "::error::APK build failed after 6 attempts"
+            # Diagnose before retrying: a Maven 429 needs a retry, an ENOSPC or
+            # a missing libhub.so for an ABI does not.
+            echo "---- disk ----"
+            df -h / /home/runner 2>/dev/null | tail -3
+            echo "---- last 60 lines of the failed build ----"
+            tail -60 /tmp/build-$attempt.log
+            echo "---- error markers ----"
+            grep -iE "error:|FAILURE:|ENOSPC|No space left|not found|429" /tmp/build-$attempt.log | head -20 || true
+            if [ "$attempt" = "3" ]; then
+              echo "::error::APK build failed after 3 attempts"
               exit 1
             fi
             echo "::warning::APK build failed (attempt $attempt); retrying in 90s"
