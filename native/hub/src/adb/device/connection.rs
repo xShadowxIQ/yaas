@@ -26,6 +26,13 @@ pub(crate) struct AdbConnection<S> {
     /// Peer's advertised max payload — outbound `WRTE`/`DATA` chunks respect it.
     pub(crate) max_payload: u32,
     next_local_id: u32,
+    /// Bytes received but not yet parsed into a message.
+    ///
+    /// Every post-handshake read goes through this buffer. Without it, a read
+    /// cancelled by a timeout between the header and the payload loses framing
+    /// permanently: the payload is then parsed as a header and the stream never
+    /// recovers. Keeping the partial message here makes cancellation safe.
+    rx: Vec<u8>,
 }
 
 impl<S> AdbConnection<S>
@@ -79,6 +86,7 @@ where
                         max_payload: message.arg1.max(1024),
                         stream,
                         next_local_id: 1,
+                        rx: Vec::new(),
                     });
                 }
                 other => bail!("Unexpected {other} during ADB handshake"),
@@ -96,8 +104,76 @@ where
         message.write_to(&mut self.stream).await
     }
 
+    /// Tries to parse one message from the buffer without reading the socket.
+    fn take_buffered(&mut self) -> Result<Option<AdbMessage>> {
+        if self.rx.len() < ADB_HEADER_SIZE {
+            return Ok(None);
+        }
+        let header: [u8; ADB_HEADER_SIZE] =
+            self.rx[..ADB_HEADER_SIZE].try_into().expect("header slice");
+        let (_, _, _, data_len) = AdbMessage::parse_header(&header)?;
+        let total = ADB_HEADER_SIZE + data_len;
+        if self.rx.len() < total {
+            return Ok(None);
+        }
+        let frame: Vec<u8> = self.rx.drain(..total).collect();
+        let (command, arg0, arg1, _) = AdbMessage::parse_header(&header)?;
+        let declared_checksum =
+            u32::from_le_bytes(header[16..20].try_into().expect("checksum"));
+        let data = frame[ADB_HEADER_SIZE..].to_vec();
+        Ok(Some(AdbMessage::from_parts(
+            command,
+            arg0,
+            arg1,
+            data,
+            declared_checksum,
+        )?))
+    }
+
+    /// Cancellation-safe message read.
     pub(crate) async fn read_message(&mut self) -> Result<AdbMessage> {
-        AdbMessage::read_from(&mut self.stream).await
+        use tokio::io::AsyncReadExt as _;
+        loop {
+            if let Some(message) = self.take_buffered()? {
+                return Ok(message);
+            }
+            let mut chunk = [0_u8; 16 * 1024];
+            let read = self
+                .stream
+                .read(&mut chunk)
+                .await
+                .context("Failed to read from ADB stream")?;
+            if read == 0 {
+                bail!("ADB connection closed while awaiting a message");
+            }
+            self.rx.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// Reads whatever is already queued, up to `budget`, without ever losing
+    /// framing. Returns true if the peer closed the stream.
+    pub(crate) async fn drain_available(&mut self, budget: std::time::Duration) -> Result<bool> {
+        use tokio::io::AsyncReadExt as _;
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            while let Some(message) = self.take_buffered()? {
+                if message.command == Command::CLSE {
+                    return Ok(true);
+                }
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            let mut chunk = [0_u8; 16 * 1024];
+            match tokio::time::timeout(remaining, self.stream.read(&mut chunk)).await {
+                Ok(Ok(0)) => bail!("ADB connection closed during drain"),
+                Ok(Ok(read)) => self.rx.extend_from_slice(&chunk[..read]),
+                Ok(Err(e)) => return Err(e).context("Failed to drain ADB stream"),
+                // No bytes arrived; the buffer keeps every partial frame intact.
+                Err(_) => return Ok(false),
+            }
+        }
     }
 
     /// Opens a stream for `service` (e.g. `shell:cmd`, `sync:`) and returns
@@ -187,37 +263,6 @@ where
     /// Drains pending acknowledgements so the device's write buffer cannot fill
     /// while a pipelined push is running. Returns true if the peer closed the
     /// stream.
-    /// Reads exactly `expected` acknowledgements.
-    ///
-    /// MUST be by count, never by a short poll timeout. `read_message` does
-    /// `read_exact(header)` then `read_exact(payload)`, so cancelling it
-    /// mid-message consumes the header and leaves the payload in the socket —
-    /// the next read then parses payload bytes as a header and the stream is
-    /// permanently desynchronised. That is exactly how the final sync verdict
-    /// went missing and the install hung at ~99%.
-    ///
-    /// The device acks one DATA frame with one OKAY, so the count is known.
-    pub(crate) async fn drain_acks(&mut self, expected: u32) -> Result<bool> {
-        for _ in 0..expected {
-            let message = match tokio::time::timeout(
-                // Generous: this must never fire mid-message in normal use.
-                std::time::Duration::from_secs(120),
-                self.read_message(),
-            )
-            .await
-            {
-                Ok(result) => result?,
-                Err(_) => bail!(
-                    "Timed out waiting for a stream acknowledgement (device stopped responding)"
-                ),
-            };
-            if message.command == Command::CLSE {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Reads one stream's data until the device closes it (`CLSE`).
     /// Acknowledges every `WRTE` as the protocol requires. Returns the
     /// concatenated payload (empty when the service produced no output).
@@ -412,17 +457,27 @@ where
         on_bytes(sent);
         frames_since_drain += 1;
         if frames_since_drain >= 32 {
-            if connection.drain_acks(frames_since_drain).await? {
+            // Availability drain: reads what the device has already sent and
+            // returns immediately when it has nothing queued. It must never
+            // require a specific number of acks — adbd does not ack every DATA
+            // frame — and it must never lose a partial frame, which the rx
+            // buffer guarantees.
+            if connection
+                .drain_available(std::time::Duration::from_millis(1))
+                .await?
+            {
                 bail!("Device closed the stream during sync send of {path}");
             }
             frames_since_drain = 0;
         }
     }
 
-    if frames_since_drain > 0 {
-        if connection.drain_acks(frames_since_drain).await? {
-            bail!("Device closed the stream during sync send of {path}");
-        }
+    if frames_since_drain > 0
+        && connection
+            .drain_available(std::time::Duration::from_millis(1))
+            .await?
+    {
+        bail!("Device closed the stream during sync send of {path}");
     }
     tracing::info!(
         sent,
