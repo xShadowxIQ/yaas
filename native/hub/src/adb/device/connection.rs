@@ -169,6 +169,46 @@ where
         Ok(())
     }
 
+    /// Sends one `WRTE` frame WITHOUT waiting for its `OKAY`.
+    ///
+    /// The sync push uses this to pipeline writes. Waiting for an ack per
+    /// 64 KiB frame turns a multi-gigabyte APK into ~130,000 round-trips,
+    /// which on this transport takes tens of minutes instead of a few.
+    pub(crate) async fn send_wrte(
+        &mut self,
+        local_id: u32,
+        remote_id: u32,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        self.send_message(&AdbMessage::new(Command::WRTE, local_id, remote_id, data))
+            .await
+    }
+
+    /// Drains pending acknowledgements so the device's write buffer cannot fill
+    /// while a pipelined push is running. Returns true if the peer closed the
+    /// stream.
+    pub(crate) async fn drain_acks(&mut self, local_id: u32) -> Result<bool> {
+        for _ in 0..512 {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(2),
+                self.read_message(),
+            )
+            .await
+            {
+                Ok(Ok(message)) => match message.command {
+                    Command::CLSE => return Ok(true),
+                    _ => {
+                        let _ = local_id;
+                    }
+                },
+                Ok(Err(e)) => return Err(e),
+                // Nothing queued right now: the device is keeping up.
+                Err(_) => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
     /// Reads one stream's data until the device closes it (`CLSE`).
     /// Acknowledges every `WRTE` as the protocol requires. Returns the
     /// concatenated payload (empty when the service produced no output).
@@ -333,6 +373,7 @@ where
 
     let mut chunk = vec![0_u8; SYNC_DATA_MAX];
     let mut sent: u64 = 0;
+    let mut frames_since_drain = 0_u32;
     loop {
         let read = reader
             .read(&mut chunk)
@@ -346,10 +387,17 @@ where
         frame.extend_from_slice(&(read as u32).to_le_bytes());
         frame.extend_from_slice(&chunk[..read]);
         connection
-            .write_stream(local_id, remote_id, &frame)
+            .send_wrte(local_id, remote_id, frame)
             .await?;
         sent += read as u64;
         on_bytes(sent);
+        frames_since_drain += 1;
+        if frames_since_drain >= 32 {
+            frames_since_drain = 0;
+            if connection.drain_acks(local_id).await? {
+                bail!("Device closed the stream during sync send of {path}");
+            }
+        }
     }
 
     let mut done = Vec::with_capacity(8);
