@@ -54,11 +54,19 @@ impl Command {
     pub(crate) fn magic(self) -> u32 {
         self.0 ^ 0xffff_ffff
     }
+
+    /// Wire encoding of the command word: the ASCII name in reading order
+    /// (`"CNXN"` = bytes `43 4e 58 4e`), i.e. big-endian relative to the
+    /// constant (adb.h's `A_CNXN` = 0x434e584e). The header's numeric fields
+    /// are little-endian; the command and magic words are this ASCII order.
+    pub(crate) fn wire_bytes(self) -> [u8; 4] {
+        self.0.to_be_bytes()
+    }
 }
 
 impl fmt::Display for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let bytes = self.0.to_le_bytes();
+        let bytes = self.wire_bytes();
         match std::str::from_utf8(&bytes) {
             Ok(name) if name.bytes().all(|b| b.is_ascii_uppercase()) => f.write_str(name),
             _ => write!(f, "{:#010x}", self.0),
@@ -110,24 +118,26 @@ impl AdbMessage {
         Self { command, arg0, arg1, data }
     }
 
-    /// Encodes the 24-byte header for this message.
+    /// Encodes the 24-byte header for this message. Command and magic go on
+    /// the wire as the ASCII name in reading order ("CNXN"); the numeric
+    /// fields are little-endian.
     pub(crate) fn encode_header(&self) -> [u8; ADB_HEADER_SIZE] {
         let mut header = [0_u8; ADB_HEADER_SIZE];
-        header[0..4].copy_from_slice(&self.command.0.to_le_bytes());
+        header[0..4].copy_from_slice(&self.command.wire_bytes());
         header[4..8].copy_from_slice(&self.arg0.to_le_bytes());
         header[8..12].copy_from_slice(&self.arg1.to_le_bytes());
         header[12..16].copy_from_slice(&(self.data.len() as u32).to_le_bytes());
         header[16..20].copy_from_slice(&checksum(&self.data).to_le_bytes());
-        header[20..24].copy_from_slice(&self.command.magic().to_le_bytes());
+        header[20..24].copy_from_slice(&Command::from_u32(self.command.magic()).wire_bytes());
         header
     }
 
     /// Parses a header. Returns `(command, arg0, arg1, data_len)`; the caller
     /// reads `data_len` payload bytes and passes them to [`Self::from_parts`].
     pub(crate) fn parse_header(header: &[u8; ADB_HEADER_SIZE]) -> Result<(Command, u32, u32, usize)> {
-        let raw = u32::from_le_bytes(header[0..4].try_into()?);
+        let raw = u32::from_be_bytes(header[0..4].try_into()?);
         let command = Command::from_u32(raw);
-        if u32::from_le_bytes(header[20..24].try_into()?) != command.magic() {
+        if u32::from_be_bytes(header[20..24].try_into()?) != command.magic() {
             bail!(
                 "ADB header magic mismatch for command {command}: expected {:#010x}",
                 command.magic()
@@ -185,7 +195,7 @@ mod tests {
     fn adler32_matches_known_vectors() {
         assert_eq!(checksum(b""), 1);
         assert_eq!(checksum(b"abc"), 0x024d_0127);
-        assert_eq!(checksum(b"Wiki"), 0x011d_01d1);
+        assert_eq!(checksum(b"Wiki"), 0x03da_0195);
     }
 
     #[test]
@@ -226,7 +236,8 @@ mod tests {
         assert_eq!(u32::from_le_bytes(header[8..12].try_into().unwrap()), ADB_MAX_PAYLOAD);
         assert_eq!(u32::from_le_bytes(header[12..16].try_into().unwrap()), 0);
         assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 1); // adler32("")
-        assert_eq!(&header[20..24], b"\xb1\x97\xa1\xbc"); // !CNXN little-endian
+        // magic = "CNXN" ^ 0xffffffff, same ASCII byte order.
+        assert_eq!(&header[20..24], b"\xbc\xb1\xa7\xb1");
     }
 
     #[test]

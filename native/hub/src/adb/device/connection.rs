@@ -276,6 +276,8 @@ where
 {
     use tokio::io::AsyncReadExt as _;
 
+    // Sync ids go on the wire as the ASCII name in reading order ("SEND"),
+    // i.e. big-endian relative to these constants.
     const ID_SEND: u32 = 0x5345_4e44; // 'SEND'
     const ID_DATA: u32 = 0x4441_5441; // 'DATA'
     const ID_DONE: u32 = 0x444f_4e45; // 'DONE'
@@ -287,7 +289,7 @@ where
     let mut send_request = path.as_bytes().to_vec();
     send_request.extend_from_slice(format!(",{:04o}", mode).as_bytes());
     let mut request = Vec::with_capacity(8 + send_request.len());
-    request.extend_from_slice(&ID_SEND.to_le_bytes());
+    request.extend_from_slice(&ID_SEND.to_be_bytes());
     request.extend_from_slice(&(send_request.len() as u32).to_le_bytes());
     request.extend_from_slice(&send_request);
     connection
@@ -304,7 +306,7 @@ where
             break;
         }
         let mut frame = Vec::with_capacity(8 + read);
-        frame.extend_from_slice(&ID_DATA.to_le_bytes());
+        frame.extend_from_slice(&ID_DATA.to_be_bytes());
         frame.extend_from_slice(&(read as u32).to_le_bytes());
         frame.extend_from_slice(&chunk[..read]);
         connection
@@ -313,7 +315,7 @@ where
     }
 
     let mut done = Vec::with_capacity(8);
-    done.extend_from_slice(&ID_DONE.to_le_bytes());
+    done.extend_from_slice(&ID_DONE.to_be_bytes());
     done.extend_from_slice(&mtime.to_le_bytes());
     connection
         .write_stream(local_id, remote_id, &done)
@@ -328,7 +330,7 @@ where
             Command::WRTE => {
                 let payload = message.data.as_slice();
                 if payload.len() >= 8 {
-                    let id = u32::from_le_bytes(payload[0..4].try_into()?);
+                    let id = u32::from_be_bytes(payload[0..4].try_into()?);
                     let len = u32::from_le_bytes(payload[4..8].try_into()?) as usize;
                     if id == ID_FAIL {
                         let body = payload
@@ -468,14 +470,14 @@ pub(crate) mod testing {
                     }
                     if let PeerScript::Sync { ok } = script {
                         let frame_done = message.data.len() >= 4
-                            && u32::from_le_bytes(message.data[0..4].try_into().unwrap())
+                            && u32::from_be_bytes(message.data[0..4].try_into().unwrap())
                                 == SYNC_DONE;
                         if frame_done {
                             let status = if ok {
-                                SYNC_OKAY.to_le_bytes().to_vec()
+                                SYNC_OKAY.to_be_bytes().to_vec()
                             } else {
                                 let error = b"failed";
-                                let mut frame = SYNC_FAIL.to_le_bytes().to_vec();
+                                let mut frame = SYNC_FAIL.to_be_bytes().to_vec();
                                 frame.extend_from_slice(&(error.len() as u32).to_le_bytes());
                                 frame.extend_from_slice(error);
                                 frame
@@ -510,7 +512,6 @@ pub(crate) mod testing {
 mod tests {
     use std::sync::Arc;
 
-    use sha2::{Digest, Sha256};
     use tokio::io::duplex;
 
     use super::super::super::auth::AdbKey;
@@ -518,11 +519,15 @@ mod tests {
     use super::*;
 
     async fn shared_key() -> Arc<AdbKey> {
-        // One 2048-bit keygen shared by all tests (pure-Rust keygen is slow).
+        // Handshake tests only sign tokens, so a 1024-bit key (much faster
+        // to generate in pure Rust) suffices; android_pubkey's 2048-bit
+        // requirement is asserted in the auth.rs tests.
         static KEY: tokio::sync::OnceCell<Arc<AdbKey>> = tokio::sync::OnceCell::const_new();
-        KEY.get_or_init(|| async { Arc::new(AdbKey::generate().await.unwrap()) })
-            .await
-            .clone()
+        KEY.get_or_init(|| async {
+            Arc::new(AdbKey::generate_with_bits(1024).await.unwrap())
+        })
+        .await
+        .clone()
     }
 
     #[tokio::test]
@@ -567,8 +572,6 @@ mod tests {
         let key = shared_key().await;
         // > SYNC_DATA_MAX so the push spans multiple DATA frames.
         let apk: Vec<u8> = (0..(SYNC_DATA_MAX + 1234)).map(|i| (i % 251) as u8).collect();
-        let expected_hash: [u8; 32] = Sha256::digest(&apk).into();
-        let _ = expected_hash;
 
         let (client_side, peer_side) = duplex(1 << 16);
         let peer = tokio::spawn(run_peer(peer_side, PeerScript::Sync { ok: true }));
@@ -583,7 +586,24 @@ mod tests {
         )
         .await
         .unwrap();
-        peer.await.unwrap();
+
+        // The peer collected every WRTE payload: SEND request + DATA frames
+        // + DONE. Verify the exact bytes, ids in ASCII order, lengths LE.
+        let collected = peer.await.unwrap();
+        let mut expected = Vec::new();
+        let mut send_request = b"/data/local/tmp/yaas.apk".to_vec();
+        send_request.extend_from_slice(b",0644");
+        expected.extend_from_slice(&0x5345_4e44_u32.to_be_bytes()); // SEND
+        expected.extend_from_slice(&(send_request.len() as u32).to_le_bytes());
+        expected.extend_from_slice(&send_request);
+        for chunk in apk.chunks(SYNC_DATA_MAX) {
+            expected.extend_from_slice(&0x4441_5441_u32.to_be_bytes()); // DATA
+            expected.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            expected.extend_from_slice(chunk);
+        }
+        expected.extend_from_slice(&0x444f_4e45_u32.to_be_bytes()); // DONE
+        expected.extend_from_slice(&1712300000_u32.to_le_bytes());
+        assert_eq!(collected, expected, "pushed sync payloads mismatch");
     }
 
     #[tokio::test]
