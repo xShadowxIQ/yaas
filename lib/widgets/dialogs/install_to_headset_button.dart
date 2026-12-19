@@ -42,6 +42,10 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
   bool _requested = false;
   bool _busy = false;
   String? _connectKey;
+  String? _pendingEndpoint;
+  String? _lastEndpoint;
+  bool _inProcessConnected = false;
+  String? _installKey;
 
   @override
   void initState() {
@@ -58,6 +62,21 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
         if (!mounted) return;
         setState(() {
           _connectKey = null;
+          _busy = false;
+          if (signal.success) {
+            // The in-process transport (#8) does not go through the adb
+            // server, so the device monitor will never report this device;
+            // track the session locally and install over it.
+            _lastEndpoint = _pendingEndpoint;
+            _inProcessConnected = signal.success;
+          }
+        });
+      }
+      if (signal.commandKey == _installKey &&
+          signal.commandType == AdbCommandKind.installWirelessApk) {
+        if (!mounted) return;
+        setState(() {
+          _installKey = null;
           _busy = false;
         });
       }
@@ -119,6 +138,14 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
   Future<void> _onPressed() async {
     if (_busy) return;
     final l10n = AppLocalizations.of(context);
+
+    // In-process session (#8): install straight over the held connection.
+    if (!context.read<DeviceState>().isConnected &&
+        _inProcessConnected &&
+        _lastEndpoint != null) {
+      await _installOverInProcess(l10n);
+      return;
+    }
 
     // A device must be selected before an install task can resolve
     // `current_device()`.
@@ -182,6 +209,7 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
     final key = 'install-to-headset-connect-${DateTime.now().microsecondsSinceEpoch}';
     setState(() {
       _connectKey = key;
+      _pendingEndpoint = target;
       _busy = true;
     });
     AdbRequest(
@@ -193,6 +221,48 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
       // can press again once the headset appears.
       setState(() => _busy = false);
     }
+  }
+
+  /// Installs the resolved APK over the in-process ADB session (#8).
+  Future<void> _installOverInProcess(AppLocalizations l10n) async {
+    final endpoint = _lastEndpoint!;
+    _requestEntries();
+    if (_entries == null) {
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      if (!mounted) return;
+    }
+    String? path = _resolveSideloadPath();
+    if (!mounted) return;
+    if (path == null) {
+      _showNoSideloadPath(l10n, widget.packageName);
+      return;
+    }
+    // Only single APKs are supported in-process for now; sideload folders
+    // with OBB layouts still need the desktop adb-server flow.
+    if (SideloadUtils.isDirectoryValid(path)) {
+      final apk = _firstApkInDir(path);
+      if (apk == null) {
+        _showNoSideloadPath(l10n, widget.packageName);
+        return;
+      }
+      path = apk;
+    }
+    final size = SideloadUtils.calculateSize(path, false);
+    final proceed = await SideloadUtils.confirmIfLowSpace(context, size);
+    if (!proceed || !mounted) return;
+    final key =
+        'install-to-headset-apk-${DateTime.now().microsecondsSinceEpoch}';
+    setState(() {
+      _installKey = key;
+      _busy = true;
+    });
+    AdbRequest(
+      command: AdbCommandInstallWirelessApk(
+        endpoint: endpoint,
+        apkPath: path,
+      ),
+      commandKey: key,
+    ).sendSignalToRust();
   }
 
   void _showNoSideloadPath(AppLocalizations l10n, String packageName) {

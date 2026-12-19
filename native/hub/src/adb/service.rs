@@ -17,6 +17,7 @@ use mdns_sd::{ServiceDaemon, ServiceEvent};
 use rinf::{DartSignal, RustSignal};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
+    net::TcpStream,
     process::Command,
     sync::{Mutex, RwLock, mpsc, mpsc::UnboundedSender, oneshot, watch},
     time::{self, timeout},
@@ -32,6 +33,9 @@ use super::{
         parse_logcat_line,
     },
 };
+use super::auth::AdbKey;
+use super::device::connection::{AdbConnection, sync_send_from};
+use super::protocol::Command as AdbWireCommand;
 use super::transport::{AdbTransport, adb_target};
 use crate::{
     adb::device::{BackupOptions, ReinstallPolicy, SideloadProgress},
@@ -227,6 +231,19 @@ pub(crate) struct AdbService {
     /// App data directory used by auxiliary tools.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     app_dir: PathBuf,
+    /// In-process ADB device sessions (#8): target `ip:port` → held TCP
+    /// connection. Used where no adb server binary exists (Android → Quest
+    /// dev-mode port 5555); the session multiplexes shell/sync streams.
+    in_process_devices: Arc<Mutex<HashMap<String, InProcessConnection>>>,
+    /// Cached ADB RSA key for the in-process AUTH handshake.
+    in_process_key: Arc<Mutex<Option<Arc<AdbKey>>>>,
+}
+
+/// A held in-process ADB connection to one device endpoint.
+#[derive(Clone, derive_more::Debug)]
+struct InProcessConnection {
+    #[debug(skip)]
+    connection: Arc<Mutex<AdbConnection<TcpStream>>>,
 }
 
 impl AdbService {
@@ -267,6 +284,8 @@ impl AdbService {
             mdns_auto_connect: first_settings.mdns_auto_connect,
             preferred_connection_type: RwLock::new(first_settings.preferred_connection_type),
             uninstall_backup: RwLock::new(uninstall_backup),
+            in_process_devices: Arc::new(Mutex::new(HashMap::new())),
+            in_process_key: Arc::new(tokio::sync::Mutex::new(None)),
             app_dir,
         });
         tokio::spawn(
@@ -963,17 +982,49 @@ impl AdbService {
             }
 
             AdbCommand::ConnectWireless(endpoint) => {
-                let result = self.connect_wireless_endpoint(&endpoint).await;
+                // Prefer the adb-server path (desktop); when no adb server can
+                // be reached — the Android case — fall back to the in-process
+                // transport (#8) which speaks the device protocol directly.
+                let result: Result<Option<AdbDevice>> =
+                    match self.connect_wireless_endpoint(&endpoint).await {
+                        Ok(device) => Ok(Some(device)),
+                        Err(server_error) => {
+                            let in_process = async {
+                                let addr =
+                                    crate::adb::transport::parse_adb_endpoint(&endpoint)?;
+                                self.in_process_connect(addr).await
+                            }
+                            .await;
+                            match in_process {
+                                Ok(_) => {
+                                    info!(%endpoint, "Wireless endpoint connected via in-process transport");
+                                    Ok(None)
+                                }
+                                Err(in_process_error) => Err(server_error.context(format!(
+                                    "adb server path failed; in-process path failed too: {in_process_error:#}"
+                                ))),
+                            }
+                        }
+                    };
+                let success = result.is_ok();
                 AdbCommandCompletedEvent {
                     command_type: AdbCommandKind::ConnectWireless,
                     command_key: key.clone(),
-                    success: result.is_ok(),
+                    success,
                 }
                 .send_signal_to_dart();
                 match result {
-                    Ok(device) => {
-                        info!(serial = %device.serial, "Wireless ADB endpoint connected");
+                    Ok(device_or_none) => {
+                        info!("Wireless ADB endpoint connected");
                         self.refresh_adb_state().await;
+                        if device_or_none.is_none() {
+                            Toast::send(
+                                "Headset connected".to_string(),
+                                format!("{endpoint}: in-process ADB"),
+                                false,
+                                None,
+                            );
+                        }
                         Ok(())
                     }
                     Err(e) => {
@@ -984,6 +1035,44 @@ impl AdbService {
                             None,
                         );
                         Err(e.context("Failed to connect to wireless ADB endpoint"))
+                    }
+                }
+            }
+
+            AdbCommand::InstallWirelessApk { endpoint, apk_path } => {
+                let result = async {
+                    // Ensure a session exists (reconnect when dropped).
+                    if let Ok(addr) = crate::adb::transport::parse_adb_endpoint(&endpoint) {
+                        let _ = self.in_process_connect(addr).await;
+                    }
+                    self.install_apk_in_process(&endpoint, Path::new(&apk_path))
+                        .await
+                }
+                .await;
+                AdbCommandCompletedEvent {
+                    command_type: AdbCommandKind::InstallWirelessApk,
+                    command_key: key.clone(),
+                    success: result.is_ok(),
+                }
+                .send_signal_to_dart();
+                match result {
+                    Ok(output) => {
+                        Toast::send(
+                            "Installed on headset".to_string(),
+                            format!("{endpoint}: {output}"),
+                            false,
+                            None,
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        Toast::send(
+                            "Headset install failed".to_string(),
+                            format!("{endpoint}: {e:#}"),
+                            true,
+                            None,
+                        );
+                        Err(e.context("Failed to install APK on headset"))
                     }
                 }
             }
@@ -1369,6 +1458,117 @@ impl AdbService {
         self.connect_device(Some(&target), preferred)
             .await
             .with_context(|| format!("Wireless device {target} did not come online"))
+    }
+
+    /// Loads (or generates on first use) the ADB RSA key used by the
+    /// in-process transport, cached for the service lifetime.
+    async fn in_process_key(&self) -> Result<Arc<AdbKey>> {
+        let mut cached = self.in_process_key.lock().await;
+        if let Some(key) = cached.as_ref() {
+            return Ok(key.clone());
+        }
+        let path = self.app_dir.join("adb").join("adbkey.der");
+        let key = Arc::new(
+            AdbKey::load_or_create(&path)
+                .await
+                .with_context(|| format!("Failed to load or create ADB key at {}", path.display()))?,
+        );
+        *cached = Some(key.clone());
+        Ok(key)
+    }
+
+    /// Connects to a device endpoint with the in-process ADB transport
+    /// (no adb server binary needed — the classic port-5555 handshake:
+    /// CNXN → AUTH → CNXN). The session is held for later install/shell use.
+    ///
+    /// Returns a short status string on success.
+    pub(crate) async fn in_process_connect(&self, addr: SocketAddr) -> Result<String> {
+        let target = adb_target(addr);
+        // Reuse a healthy held session when present.
+        if self.in_process_devices.lock().await.contains_key(&target) {
+            return Ok(format!("already connected to {target}"));
+        }
+        let key = self.in_process_key().await?;
+        // TCP connect is quick; the AUTH round-trip can wait on the headset's
+        // authorization dialog, so it gets a generous budget.
+        const TCP_TIMEOUT: Duration = Duration::from_secs(10);
+        const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+        let stream = timeout(TCP_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| anyhow!("Timed out connecting to {target} after {}s", TCP_TIMEOUT.as_secs()))?
+            .with_context(|| format!("Failed to open TCP connection to {target}"))?;
+        let connection = timeout(HANDSHAKE_TIMEOUT, AdbConnection::connect(stream, &key))
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "ADB handshake with {target} timed out after {}s (authorize the RSA key on the headset)",
+                    HANDSHAKE_TIMEOUT.as_secs()
+                )
+            })?
+            .with_context(|| format!("ADB handshake with {target} failed"))?;
+        self.in_process_devices.lock().await.insert(
+            target.clone(),
+            InProcessConnection { connection: Arc::new(Mutex::new(connection)) },
+        );
+        info!(%target, "In-process ADB connection established");
+        Ok(format!("connected to {target}"))
+    }
+
+    /// Installs an APK on an in-process-connected device: streams the APK
+    /// with the sync protocol to `/data/local/tmp`, runs `pm install -r`,
+    /// and cleans up. Works without an adb server binary (Android host).
+    #[instrument(skip(self, apk_path), err)]
+    pub(crate) async fn install_apk_in_process(
+        &self,
+        endpoint: &str,
+        apk_path: &Path,
+    ) -> Result<String> {
+        let addr = crate::adb::transport::parse_adb_endpoint(endpoint)?;
+        let target = adb_target(addr);
+        let connection = {
+            let devices = self.in_process_devices.lock().await;
+            devices
+                .get(&target)
+                .cloned()
+                .ok_or_else(|| anyhow!("Not connected to {target}; connect first"))?
+        };
+        let mut connection = connection.connection.lock().await;
+
+        let remote_path = "/data/local/tmp/yaas_install.apk";
+        let mut apk = tokio::fs::File::open(apk_path)
+            .await
+            .with_context(|| format!("Failed to open {}", apk_path.display()))?;
+        let mtime = apk
+            .metadata()
+            .await
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs() as u32)
+            .unwrap_or(0);
+        debug!(%target, path = %apk_path.display(), "Pushing APK via in-process sync");
+        sync_send_from(&mut *connection, remote_path, &mut apk, 0o644, mtime)
+            .await
+            .with_context(|| format!("Failed to push {} to {target}", apk_path.display()))?;
+
+        debug!(%target, "Running pm install");
+        let output = connection
+            .shell(&format!("pm install -r {remote_path}"))
+            .await
+            .context("Failed to run pm install on headset")?;
+        let output_text = String::from_utf8_lossy(&output).trim().to_string();
+        if !output_text.contains("Success") {
+            // Best-effort cleanup so the temp APK does not eat headset storage.
+            let _ = connection.shell(&format!("rm -f {remote_path}")).await;
+            bail!("Headset install failed: {output_text}");
+        }
+        let _ = connection.shell(&format!("rm -f {remote_path}")).await;
+        Ok(output_text)
+    }
+
+    /// Drops the held in-process session for `addr` (if any).
+    pub(crate) async fn in_process_disconnect(&self, addr: SocketAddr) {
+        self.in_process_devices.lock().await.remove(&adb_target(addr));
     }
 
     /// Connects to an ADB device

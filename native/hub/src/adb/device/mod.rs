@@ -1,4 +1,5 @@
 mod backup;
+pub(crate) mod connection;
 mod sideload;
 mod transfer;
 
