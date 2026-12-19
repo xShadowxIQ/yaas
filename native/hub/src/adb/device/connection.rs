@@ -528,6 +528,20 @@ where
                     } else if id != ID_OKAY {
                         bail!("Unexpected sync reply id {id:#010x}");
                     }
+                    // The verdict IS the end of the exchange. adbd does not
+                    // close the stream afterwards — the HOST closes it — so
+                    // waiting for CLSE here blocked forever after a complete
+                    // transfer ("All bytes sent; waiting for the verdict").
+                    connection
+                        .send_message(&AdbMessage::new(
+                            Command::OKAY,
+                            local_id,
+                            remote_id,
+                            Vec::new(),
+                        ))
+                        .await?;
+                    debug!(path, failed = failure.is_some(), "Sync verdict received");
+                    break;
                 }
                 connection
                     .send_message(&AdbMessage::new(
@@ -543,6 +557,16 @@ where
             other => bail!("Unexpected {other} during sync send"),
         }
     }
+
+    // Close our side; the device waits for this to tear the service down.
+    let _ = connection
+        .send_message(&AdbMessage::new(
+            Command::CLSE,
+            local_id,
+            remote_id,
+            Vec::new(),
+        ))
+        .await;
     match failure {
         Some(error) => Err(anyhow!("Device rejected sync send of {path}: {error}")),
         None => Ok(()),

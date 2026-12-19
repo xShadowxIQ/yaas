@@ -85,22 +85,25 @@ jobs:
         id: cache-rust
         uses: actions/cache@v4
         with:
-          # Exact-key only (no restore-keys). The Rust target dir is the single
-          # biggest cost here, but a cache built for a different ABI set used to
-          # be restored into a universal build and broke it. The key pins the
-          # target set, the toolchain and the lockfiles, so a mismatch simply
-          # misses instead of poisoning the build.
+          # The Cargo workspace is at the REPO ROOT, so cargo-ndk writes its
+          # artifacts to ./target/<triple>/ — not native/hub/target, which is
+          # what an earlier attempt cached (it does not exist on the runner,
+          # which is why the warm run was no faster than the cold one).
+          # Only the Android triples are cached; the full target dir is 7 GB.
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            native/hub/target
+            target/aarch64-linux-android
+            target/armv7-linux-androideabi
+            target/x86_64-linux-android
+            target/release
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-yaas-arm-arm64-${{ hashFiles('native/Cargo.lock', 'native/**/Cargo.toml', 'native/rust-toolchain.toml', 'pubspec.lock') }}
-          # A Cargo.lock change should not throw away the whole target dir: the
-          # dependency crates are the expensive part and most survive.
+          key: ${{ runner.os }}-yaas-ndk-arm-arm64-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'native/hub/Cargo.toml', 'native/yarc/Cargo.toml', 'native/magic_cast/Cargo.toml', 'pubspec.lock') }}
+          # A dependency bump should not discard the whole triple dir: the
+          # expensive third-party crates mostly survive.
           restore-keys: |
-            ${{ runner.os }}-yaas-arm-arm64-
+            ${{ runner.os }}-yaas-ndk-arm-arm64-
 
       - name: Free disk on the runner
         run: |
