@@ -11,6 +11,7 @@ use crate::{
         PackageName,
         device::{ReinstallPolicy, SideloadProgress},
     },
+    models::signals::task::TaskStatus,
     task::acquire_permit_or_cancel,
 };
 
@@ -209,6 +210,32 @@ impl TaskManager {
         );
 
         let adb_service = self.adb_service.clone();
+
+        // Android has no adb server, so `current_device()` is always None
+        // there: every install task resolved a device that cannot exist and
+        // failed before touching the headset. Route over the held in-process
+        // session instead.
+        if crate::adb::service::AdbService::is_in_process_only() {
+            let path = Path::new(&apk_path);
+            update_progress(ProgressUpdate {
+                status: TaskStatus::Running,
+                step_number: 1,
+                step_progress: Some(0.0),
+                message: "Installing over the connected headset...".into(),
+            });
+            adb_service
+                .install_path_in_process(path)
+                .await
+                .with_context(|| format!("In-process install of {}", path.display()))?;
+            update_progress(ProgressUpdate {
+                status: TaskStatus::Running,
+                step_number: 1,
+                step_progress: Some(1.0),
+                message: "Installed on the headset".into(),
+            });
+            return Ok(());
+        }
+
         let device = adb_service.current_device().await?;
 
         let settings = self.settings.read().await;
@@ -260,6 +287,31 @@ impl TaskManager {
         );
 
         let adb_service = self.adb_service.clone();
+
+        // Same Android constraint as handle_install_apk: no adb server means
+        // no `current_device()`. Install the sideload directory (APK + OBB)
+        // over the held in-process session.
+        if crate::adb::service::AdbService::is_in_process_only() {
+            let path = Path::new(&app_path);
+            update_progress(ProgressUpdate {
+                status: TaskStatus::Running,
+                step_number: 1,
+                step_progress: Some(0.0),
+                message: "Installing over the connected headset...".into(),
+            });
+            adb_service
+                .install_path_in_process(path)
+                .await
+                .with_context(|| format!("In-process sideload install of {}", path.display()))?;
+            update_progress(ProgressUpdate {
+                status: TaskStatus::Running,
+                step_number: 1,
+                step_progress: Some(1.0),
+                message: "Installed on the headset".into(),
+            });
+            return Ok(());
+        }
+
         let device = adb_service.current_device().await?;
 
         let settings = self.settings.read().await;
@@ -314,6 +366,27 @@ impl TaskManager {
         );
 
         let adb_service = self.adb_service.clone();
+
+        if crate::adb::service::AdbService::is_in_process_only() {
+            update_progress(ProgressUpdate {
+                status: TaskStatus::Running,
+                step_number: 1,
+                step_progress: Some(0.0),
+                message: "Uninstalling from the headset...".into(),
+            });
+            adb_service
+                .uninstall_in_process(package.as_str())
+                .await
+                .with_context(|| format!("In-process uninstall of {}", package.as_str()))?;
+            update_progress(ProgressUpdate {
+                status: TaskStatus::Running,
+                step_number: 1,
+                step_progress: Some(1.0),
+                message: "Uninstalled".into(),
+            });
+            return Ok(());
+        }
+
         let device = adb_service.current_device().await?;
 
         self.run_adb_one_step(

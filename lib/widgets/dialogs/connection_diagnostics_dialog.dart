@@ -1,5 +1,8 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../../services/usb_autoconnect.dart';
 import '../../providers/adb_state.dart';
 import '../../providers/device_state.dart';
 import '../../providers/settings_state.dart';
@@ -164,13 +167,21 @@ class ConnectionDiagnosticsDialog extends StatelessWidget {
       return l10n.diagnosticsUnknownDesc;
     }
 
-    final deviceLevel = device.isConnected ? _DiagLevel.ok : _DiagLevel.info;
+    // Android has no adb server, so DeviceState (fed by DeviceChangedEvent)
+    // never populates there. The live in-process session is the real device.
+    final usbSession = Platform.isAndroid
+        ? Provider.of<UsbAutoConnect>(context, listen: false).endpoint
+        : null;
+    final hasDevice = device.isConnected || usbSession != null;
+    final deviceLevel = hasDevice ? _DiagLevel.ok : _DiagLevel.info;
     final deviceDesc = device.isConnected
         ? '"${device.deviceName}" • ${device.deviceSerial}'
+        : usbSession != null
+        ? 'Headset over USB • $usbSession'
         : l10n.noDeviceConnected;
 
     Widget? activeDeviceDetails() {
-      if (!device.isConnected) return null;
+      if (!hasDevice) return null;
       // final storageStatus = device.isStorageConnected == null
       //     ? l10n.deviceStorageStatusUnknown
       //     : device.isStorageConnected == true

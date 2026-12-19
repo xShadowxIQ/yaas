@@ -612,7 +612,8 @@ impl AdbService {
                 }
             }
 
-            if self.try_current_device().await.is_none()
+            if !Self::in_process_only()
+                && self.try_current_device().await.is_none()
                 && devices.iter().any(|d| d.state == DeviceState::Device)
             {
                 info!("Found available device, auto-connecting");
@@ -1623,6 +1624,159 @@ impl AdbService {
     /// Drops the held in-process session for `addr` (if any).
     pub(crate) async fn in_process_disconnect(&self, addr: SocketAddr) {
         self.in_process_devices.lock().await.remove(&adb_target(addr));
+    }
+
+    /// Public Android check for the task layer.
+    pub(crate) const fn is_in_process_only() -> bool {
+        Self::in_process_only()
+    }
+
+    /// Returns the first `.apk` in `dir`, or None.
+    fn first_apk_in(dir: &Path) -> Option<PathBuf> {
+        std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+            p.is_file()
+                && p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
+        })
+    }
+
+    /// Best-effort package name for a sideload directory: YAAS names the folder
+    /// after the package, and a `package.txt`/`install.txt` may name it too.
+    fn package_hint_for(dir: &Path) -> Option<String> {
+        for candidate in ["package.txt", "package_name.txt"] {
+            if let Ok(text) = std::fs::read_to_string(dir.join(candidate)) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        let name = dir.file_name()?.to_string_lossy().to_string();
+        // A package name has at least one dot and no spaces.
+        if name.contains('.') && !name.contains(' ') {
+            return Some(name);
+        }
+        None
+    }
+
+    /// Endpoint of the live in-process session, if one is held.
+    pub(crate) async fn in_process_endpoint(&self) -> Option<String> {
+        self.in_process_devices
+            .lock()
+            .await
+            .keys()
+            .next()
+            .cloned()
+    }
+
+    /// Installs a local path over the held in-process session.
+    ///
+    /// Android has no adb server, so `current_device()` is always `None`
+    /// there and every install task that resolves it fails. This is the
+    /// equivalent path: a file is installed directly; a sideload directory
+    /// contributes its APK plus any OBB payloads.
+    #[instrument(skip(self), err)]
+    pub(crate) async fn install_path_in_process(&self, path: &Path) -> Result<String> {
+        let endpoint = self
+            .in_process_endpoint()
+            .await
+            .ok_or_else(|| anyhow!("No ADB session held; connect the headset first"))?;
+
+        if path.is_file() {
+            return self.install_apk_in_process(&endpoint, path).await;
+        }
+
+        let apk = Self::first_apk_in(path)
+            .ok_or_else(|| anyhow!("No .apk found in {}", path.display()))?;
+        let result = self.install_apk_in_process(&endpoint, &apk).await?;
+
+        // OBB payloads live beside the APK; push any to the package's obb dir.
+        let package = Self::package_hint_for(path).unwrap_or_else(|| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        });
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("obb")) {
+                    if let Some(name) = p.file_name() {
+                        self.push_file_in_process(
+                            &endpoint,
+                            &p,
+                            &format!(
+                                "/sdcard/Android/obb/{}/{}",
+                                package,
+                                name.to_string_lossy()
+                            ),
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Uninstalls a package over the held in-process session.
+    pub(crate) async fn uninstall_in_process(&self, package: &str) -> Result<String> {
+        let endpoint = self
+            .in_process_endpoint()
+            .await
+            .ok_or_else(|| anyhow!("No ADB session held; connect the headset first"))?;
+        let addr = crate::adb::transport::parse_adb_endpoint(&endpoint)?;
+        let target = adb_target(addr);
+        let connection = {
+            let devices = self.in_process_devices.lock().await;
+            devices
+                .get(&target)
+                .cloned()
+                .ok_or_else(|| anyhow!("Not connected to {target}"))?
+        };
+        let mut connection = connection.connection.lock().await;
+        let output = connection
+            .shell(&format!("pm uninstall {package}"))
+            .await
+            .context("Failed to run pm uninstall on headset")?;
+        let text = String::from_utf8_lossy(&output).trim().to_string();
+        if !text.contains("Success") {
+            bail!("Headset uninstall failed: {text}");
+        }
+        Ok(text)
+    }
+
+    /// Pushes one local file to an absolute path on the device.
+    async fn push_file_in_process(
+        &self,
+        endpoint: &str,
+        local: &Path,
+        remote: &str,
+    ) -> Result<()> {
+        let addr = crate::adb::transport::parse_adb_endpoint(endpoint)?;
+        let target = adb_target(addr);
+        let connection = {
+            let devices = self.in_process_devices.lock().await;
+            devices
+                .get(&target)
+                .cloned()
+                .ok_or_else(|| anyhow!("Not connected to {target}"))?
+        };
+        let mut connection = connection.connection.lock().await;
+        // The obb directory is not guaranteed to exist on a fresh headset.
+        let parent = remote.rsplit_once('/').map(|(p, _)| p).unwrap_or("/");
+        let _ = connection.shell(&format!("mkdir -p {parent}")).await;
+        let mut file = tokio::fs::File::open(local)
+            .await
+            .with_context(|| format!("Failed to open {}", local.display()))?;
+        let mtime = std::fs::metadata(local)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        sync_send_from(&mut *connection, remote, &mut file, 0o644, mtime)
+            .await
+            .with_context(|| format!("Failed to push {} to {target}", local.display()))
     }
 
     /// Connects to an ADB device
