@@ -26,6 +26,7 @@ import 'providers/cloud_apps_state.dart';
 import 'providers/task_state.dart';
 import 'providers/settings_state.dart';
 import 'providers/log_state.dart';
+import 'services/usb_autoconnect.dart';
 import 'providers/app_state.dart';
 import 'providers/app_update_state.dart';
 import 'navigation.dart';
@@ -126,6 +127,12 @@ void main() async {
   );
 
   await initializeRust(messages.assignRustSignal);
+
+  // Android has no adb server to notice a plugged-in headset, so the wired
+  // USB-C bridge has to be opened on purpose. Start it after the Rust signal
+  // layer exists, otherwise the connect request has nowhere to go.
+  final usbAutoConnect = UsbAutoConnect();
+  unawaited(usbAutoConnect.start());
 
   messages.Toast.rustSignalStream.listen((message) {
     final toast = message.message;

@@ -4,6 +4,18 @@ on:
   push:
     branches: [feature/android-port]
   workflow_dispatch:
+    inputs:
+      full:
+        description: "Build every ABI + the universal APK (slow). Default: arm64 only."
+        type: boolean
+        default: false
+
+# Iterating means pushing fixes faster than a build finishes. Without this,
+# every superseded commit keeps burning a runner for ~19 minutes and the new
+# one queues behind it.
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   android:
@@ -68,6 +80,19 @@ jobs:
           yes | sdkmanager --licenses
           echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
           echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+
+      - name: Cache Rust + Gradle + pub
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/hub/target
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-yaas-${{ hashFiles('native/**/Cargo.toml', 'native/Cargo.lock', 'pubspec.lock', 'android/**/*.gradle*') }}
+          restore-keys: |
+            ${{ runner.os }}-yaas-
 
       - name: Flutter pub get
         run: flutter pub get --enforce-lockfile
@@ -246,10 +271,28 @@ jobs:
           # it kills the whole release build on its own. Retry with backoff
           # (flutter's built-in retry only fires once and also hits the 429).
           CODE="${{ vars.ANDROID_VERSION_CODE || '80' }}"
-          build_apks() {
-            flutter build apk --release --build-number="$CODE" || return 1
-            flutter build apk --release --split-per-abi --build-number="$CODE" || return 1
-          }
+          # Default build is arm64-v8a ONLY.
+          #
+          # --target-platform restricts the NDK compile as well as packaging,
+          # so this is where the time goes: the old config built universal
+          # (all 3 ABIs) AND split-per-abi (all 3 again) = six ABI compiles
+          # for two artifacts. arm64 alone is one compile for one artifact,
+          # and arm64 is the only ABI phones and Quest headsets use.
+          #
+          # Dispatch with full=true to get every ABI plus the universal APK.
+          if [ "${{ inputs.full }}" = "true" ]; then
+            echo "FULL BUILD: all ABIs + universal APK"
+            build_apks() {
+              flutter build apk --release --build-number="$CODE" || return 1
+              flutter build apk --release --split-per-abi --build-number="$CODE" || return 1
+            }
+          else
+            echo "ARM64-ONLY BUILD: android-arm64"
+            build_apks() {
+              flutter build apk --release --target-platform=android-arm64 \
+                --split-per-abi --build-number="$CODE" || return 1
+            }
+          fi
           for attempt in 1 2 3 4 5 6; do
             if build_apks; then
               echo "APK build succeeded on attempt $attempt"
@@ -271,21 +314,27 @@ jobs:
           AAPT2=$(find "$ANDROID_SDK_ROOT/build-tools" -name aapt2 -type f | sort | tail -1)
           APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner -type f | sort | tail -1)
           echo "using aapt2: $AAPT2"
-          BADGING=$("$AAPT2" dump badging build/app/outputs/flutter-apk/app-release.apk)
+          # Quick builds produce arm64 only; verify whichever APK exists.
+          PRIMARY=build/app/outputs/flutter-apk/app-release.apk
+          if [ ! -f "$PRIMARY" ]; then
+            PRIMARY=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          fi
+          echo "verifying $PRIMARY"
+          BADGING=$("$AAPT2" dump badging "$PRIMARY")
           echo "$BADGING" | grep -E "package:|sdkVersion|uses-permission"
           echo "$BADGING" | grep -q "android.permission.INTERNET" \
             || (echo "::error::APK is missing android.permission.INTERNET"; exit 1)
           # The release must be signed with the stable release key, and the
           # versionCode must be high enough to be an upgrade over any older
           # published build (all earlier releases shipped versionCode=1).
-          CODE=$("$AAPT2" dump badging build/app/outputs/flutter-apk/app-release.apk \
+          CODE=$("$AAPT2" dump badging "$PRIMARY" \
                  | grep -o "versionCode='[0-9]*'" | head -1 | grep -o "[0-9]*")
           echo "versionCode: $CODE"
           if [ -z "$CODE" ] || [ "$CODE" -lt 2 ]; then
             echo "::error::versionCode must increase across releases (got '$CODE')"
             exit 1
           fi
-          DIGEST=$("$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk \
+          DIGEST=$("$APKSIGNER" verify --print-certs "$PRIMARY" \
                    | grep -i 'SHA-256 digest' | head -1 | sed 's/.*: //' | tr -d '[:space:]' | tr 'A-Z' 'a-z')
           echo "signer SHA-256: $DIGEST"
           EXPECT=e457b7f6ae630ae4652dea2234a9948d467281daf1416205b8f1e71e1fdfd88d
@@ -294,31 +343,34 @@ jobs:
             exit 1
           fi
           echo "stable release signer confirmed"
-          # The Rust core must ship for every ABI we claim to support.
-          python3 - <<'PYEOF'
-          import zipfile, sys
-          z = zipfile.ZipFile("build/app/outputs/flutter-apk/app-release.apk")
-          libs = {n.split("/")[1] for n in z.namelist()
+          # The Rust core must ship for every ABI this APK claims to support.
+          # Default builds are arm64-only by design, so assert against what
+          # was actually requested instead of a fixed three-ABI list.
+          FULL="${{ inputs.full }}"
+          if [ -z "$FULL" ]; then FULL="false"; fi
+          python3 - "$PRIMARY" "$FULL" <<'PYEOF'
+          import sys, zipfile
+          apk, full = sys.argv[1], sys.argv[2] == "true"
+          z = zipfile.ZipFile(apk)
+          names = z.namelist()
+          libs = {n.split("/")[1] for n in names
                   if n.startswith("lib/") and n.endswith(".so")}
           abis = {a for a in libs if a.startswith(("arm64", "armeabi", "x86"))}
           print("ABIs with native libs:", sorted(abis))
-          missing = [a for a in ("arm64-v8a", "armeabi-v7a", "x86_64")
+          expected = ("arm64-v8a", "armeabi-v7a", "x86_64") if full else ("arm64-v8a",)
+          missing = [a for a in expected
                      if not any(n.startswith("lib/%s/" % a) and "libhub.so" in n
-                                for n in z.namelist())]
+                                for n in names)]
           if missing:
               print("::error::APK is missing libhub.so for:", missing)
               sys.exit(1)
-          print("libhub.so present for all target ABIs")
+          print("libhub.so present for", ", ".join(expected))
           PYEOF
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: yaas-android-apk
-          path: |
-            build/app/outputs/flutter-apk/app-release.apk
-            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
-            build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
-            build/app/outputs/flutter-apk/app-x86_64-release.apk
+          path: build/app/outputs/flutter-apk/*.apk
           if-no-files-found: error
           retention-days: 30

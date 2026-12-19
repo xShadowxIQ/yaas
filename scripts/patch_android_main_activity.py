@@ -304,6 +304,7 @@ class MainActivity : FlutterActivity() {{
     private var usbBridge: UsbAdbBridge? = null
     private var pendingUsbResult: MethodChannel.Result? = null
     private var usbPermissionReceiver: android.content.BroadcastReceiver? = null
+    private var usbAttachReceiver: android.content.BroadcastReceiver? = null
 
     /// Asks the system for permission to talk to `device`; the result lands
     /// in the ACTION_USB_PERMISSION broadcast registered in onCreate.
@@ -349,6 +350,53 @@ class MainActivity : FlutterActivity() {{
         }}
         usbPermissionReceiver = receiver
         val filter = android.content.IntentFilter(USB_PERMISSION_ACTION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {{
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        }} else {{
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(receiver, filter)
+        }}
+    }}
+
+    /// Notifies Dart when a USB device is plugged in or removed, so the app
+    /// can connect without the user opening a dialog and tapping a button.
+    private fun registerUsbAttachReceiver() {{
+        if (usbAttachReceiver != null) return
+        val receiver = object : android.content.BroadcastReceiver() {{
+            override fun onReceive(ctx: Context?, intent: Intent?) {{
+                when (intent?.action) {{
+                    UsbManager.ACTION_USB_DEVICE_ATTACHED -> {{
+                        val device: UsbDevice? =
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {{
+                                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                            }} else {{
+                                @Suppress("DEPRECATION")
+                                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                            }}
+                        val hasAdb = device?.let {{ findAdbInterface(it) != null }} ?: false
+                        Log.i(TAG, "USB attached: ${{device?.deviceName}} adb=$hasAdb")
+                        usbChannel?.invokeMethod(
+                            "onUsbAttached",
+                            mapOf(
+                                "deviceName" to device?.deviceName,
+                                "hasAdb" to hasAdb,
+                            ),
+                        )
+                    }}
+                    UsbManager.ACTION_USB_DEVICE_DETACHED -> {{
+                        Log.i(TAG, "USB detached")
+                        usbBridge?.close()
+                        usbBridge = null
+                        usbChannel?.invokeMethod("onUsbDetached", null)
+                    }}
+                }}
+            }}
+        }}
+        usbAttachReceiver = receiver
+        val filter = android.content.IntentFilter().apply {{
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }}
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {{
             registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
         }} else {{
@@ -489,6 +537,9 @@ class MainActivity : FlutterActivity() {{
         // Wired USB-C headset (#13): the permission dialog's answer arrives
         // as a broadcast, so the receiver must exist before any request.
         registerUsbPermissionReceiver()
+        // Auto-detect: a plugged-in headset must appear without the user
+        // hunting through a dialog first.
+        registerUsbAttachReceiver()
     }}
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {{
@@ -796,6 +847,8 @@ def add_runtime_notification_permission(source: str) -> str:
         usbBridge = null
         usbPermissionReceiver?.let { runCatching { unregisterReceiver(it) } }
         usbPermissionReceiver = null
+        usbAttachReceiver?.let { runCatching { unregisterReceiver(it) } }
+        usbAttachReceiver = null
         super.onDestroy()
     }
 }"""
