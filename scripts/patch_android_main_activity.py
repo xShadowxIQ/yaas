@@ -710,10 +710,6 @@ def add_runtime_notification_permission(source: str) -> str:
 
     on_destroy = """    override fun onDestroy() {
         multicastLock?.release()
-        usbBridge?.close()
-        usbBridge = null
-        usbPermissionReceiver?.let { runCatching { unregisterReceiver(it) } }
-        usbPermissionReceiver = null
         super.onDestroy()
     }
 }"""
@@ -739,6 +735,10 @@ def add_runtime_notification_permission(source: str) -> str:
 
     override fun onDestroy() {
         multicastLock?.release()
+        usbBridge?.close()
+        usbBridge = null
+        usbPermissionReceiver?.let { runCatching { unregisterReceiver(it) } }
+        usbPermissionReceiver = null
         super.onDestroy()
     }
 }"""
