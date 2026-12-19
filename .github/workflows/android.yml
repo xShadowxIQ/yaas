@@ -280,17 +280,20 @@ jobs:
           # and arm64 is the only ABI phones and Quest headsets use.
           #
           # Dispatch with full=true to get every ABI plus the universal APK.
+          # Default: ONE universal APK carrying every ABI. A single artifact
+          # installs on any device, so there is never a "wrong package" file to
+          # pick, and it is one packaging pass instead of two.
+          # Dispatch with full=true to ALSO emit the small per-ABI splits.
           if [ "${{ inputs.full }}" = "true" ]; then
-            echo "FULL BUILD: all ABIs + universal APK"
+            echo "FULL BUILD: universal + per-ABI splits"
             build_apks() {
               flutter build apk --release --build-number="$CODE" || return 1
               flutter build apk --release --split-per-abi --build-number="$CODE" || return 1
             }
           else
-            echo "ARM64-ONLY BUILD: android-arm64"
+            echo "UNIVERSAL BUILD: all ABIs in one APK"
             build_apks() {
-              flutter build apk --release --target-platform=android-arm64 \
-                --split-per-abi --build-number="$CODE" || return 1
+              flutter build apk --release --build-number="$CODE" || return 1
             }
           fi
           for attempt in 1 2 3 4 5 6; do
@@ -344,8 +347,7 @@ jobs:
           fi
           echo "stable release signer confirmed"
           # The Rust core must ship for every ABI this APK claims to support.
-          # Default builds are arm64-only by design, so assert against what
-          # was actually requested instead of a fixed three-ABI list.
+          # Every shipped APK must carry all three ABIs.
           FULL="${{ inputs.full }}"
           if [ -z "$FULL" ]; then FULL="false"; fi
           python3 - "$PRIMARY" "$FULL" <<'PYEOF'
@@ -357,7 +359,9 @@ jobs:
                   if n.startswith("lib/") and n.endswith(".so")}
           abis = {a for a in libs if a.startswith(("arm64", "armeabi", "x86"))}
           print("ABIs with native libs:", sorted(abis))
-          expected = ("arm64-v8a", "armeabi-v7a", "x86_64") if full else ("arm64-v8a",)
+          # Both modes must ship all ABIs: the default universal APK contains
+          # them, and a full build emits the splits alongside.
+          expected = ("arm64-v8a", "armeabi-v7a", "x86_64")
           missing = [a for a in expected
                      if not any(n.startswith("lib/%s/" % a) and "libhub.so" in n
                                 for n in names)]
