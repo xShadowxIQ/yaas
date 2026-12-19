@@ -195,6 +195,14 @@ jobs:
           cargo test -p hub --lib downloader::repo::newrepo::pipeline_test -- --nocapture
           cargo test -p hub --lib android_paths_tests -- --nocapture
 
+      - name: Test ADB device transport (in-process Quest sideload)
+        run: |
+          # Serial: the scripted-peer tests share a keygen budget and the
+          # handshake fixtures are order-sensitive. `timeout` guards against a
+          # regression that parks the suite instead of failing it (a missing
+          # CLSE once hung these forever with no output).
+          timeout 300 cargo test -p hub --lib adb:: -- --test-threads=1
+
       - name: rinf gen (generates Dart bindings + builds Rust lib for Android)
         run: |
           rinf gen

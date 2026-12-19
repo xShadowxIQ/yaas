@@ -252,13 +252,14 @@ mod tests {
         // Last word: public exponent 65537 little-endian.
         let exp_start = encoded.len() - 4;
         assert_eq!(&encoded[exp_start..], &65537_u32.to_le_bytes());
-        // The modulus words must reconstruct the key's modulus.
+        // The modulus words must reconstruct the key's modulus. Each word is a
+        // u32 little-endian, and the words run least-significant first, so read
+        // the chunks in reverse order to get the big-endian integer.
         let mut n_be = Vec::with_capacity(KEY_BYTES);
-        for word in encoded[8..8 + KEY_BYTES].chunks_exact(4) {
+        for word in encoded[8..8 + KEY_BYTES].chunks_exact(4).rev() {
             let value = u32::from_le_bytes(word.try_into().unwrap());
             n_be.extend_from_slice(&value.to_be_bytes());
         }
-        n_be.reverse();
         assert_eq!(BigUint::from_bytes_be(&n_be), *key.private.n());
     }
 

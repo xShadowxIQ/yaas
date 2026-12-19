@@ -466,6 +466,14 @@ pub(crate) mod testing {
                         {
                             return collected;
                         }
+                        // A real `shell:` service closes the stream when the
+                        // command exits; the client blocks until CLSE. Keep
+                        // draining afterwards so the client's trailing OKAY
+                        // acks do not hit a closed pipe.
+                        let _ = AdbMessage::new(Command::CLSE, 100, local, Vec::new())
+                            .write_to(&mut stream)
+                            .await;
+                        continue;
                     }
                 }
                 Command::WRTE => {
@@ -506,7 +514,9 @@ pub(crate) mod testing {
                             {
                                 return collected;
                             }
-                            return collected;
+                            // Drain the client's closing acks rather than
+                            // dropping the stream under its feet.
+                            continue;
                         }
                     }
                 }
@@ -531,13 +541,9 @@ mod tests {
     async fn shared_key() -> Arc<AdbKey> {
         // Handshake tests only sign tokens, so a 1024-bit key (much faster
         // to generate in pure Rust) suffices; android_pubkey's 2048-bit
-        // requirement is asserted in the auth.rs tests.
-        static KEY: tokio::sync::OnceCell<Arc<AdbKey>> = tokio::sync::OnceCell::const_new();
-        KEY.get_or_init(|| async {
-            Arc::new(AdbKey::generate_with_bits(1024).await.unwrap())
-        })
-        .await
-        .clone()
+        // requirement is asserted in the auth.rs tests. One key per test:
+        // a shared cross-runtime OnceCell parked instead of initializing.
+        Arc::new(AdbKey::generate_with_bits(1024).await.unwrap())
     }
 
     #[tokio::test]
@@ -548,6 +554,9 @@ mod tests {
 
         let connection = AdbConnection::connect(client_side, &key).await.unwrap();
         assert_eq!(connection.max_payload, 1 << 20);
+        // The scripted peer only returns once the stream hits EOF (or it is
+        // told to close a stream), so drop the client end before joining it.
+        drop(connection);
         peer.await.unwrap();
     }
 
@@ -574,6 +583,8 @@ mod tests {
         let mut connection = AdbConnection::connect(client_side, &key).await.unwrap();
         let output = connection.shell("echo Success").await.unwrap();
         assert_eq!(String::from_utf8_lossy(&output), "Success\n");
+        // The peer keeps draining until EOF; close our end so it can finish.
+        drop(connection);
         peer.await.unwrap();
     }
 
@@ -599,6 +610,7 @@ mod tests {
 
         // The peer collected every WRTE payload: SEND request + DATA frames
         // + DONE. Verify the exact bytes, ids in ASCII order, lengths LE.
+        drop(connection);
         let collected = peer.await.unwrap();
         let mut expected = Vec::new();
         let mut send_request = b"/data/local/tmp/yaas.apk".to_vec();
@@ -627,6 +639,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("failed"), "got: {error}");
+        drop(connection);
         peer.await.unwrap();
     }
 }
