@@ -34,7 +34,7 @@ use super::{
     },
 };
 use super::auth::AdbKey;
-use super::device::connection::{AdbConnection, sync_send_from};
+use super::device::connection::{AdbConnection, sync_send_from, sync_send_from_progress};
 use super::protocol::Command as AdbWireCommand;
 use super::transport::{AdbTransport, adb_target};
 use crate::{
@@ -1760,6 +1760,17 @@ impl AdbService {
         endpoint: &str,
         apk_path: &Path,
     ) -> Result<String> {
+        self.install_apk_in_process_progress(endpoint, apk_path, &mut |_: u64| {})
+            .await
+    }
+
+    /// Installs an APK, reporting cumulative bytes pushed.
+    async fn install_apk_in_process_progress(
+        &self,
+        endpoint: &str,
+        apk_path: &Path,
+        on_bytes: &mut (dyn FnMut(u64) + Send),
+    ) -> Result<String> {
         let addr = crate::adb::transport::parse_adb_endpoint(endpoint)?;
         let target = adb_target(addr);
         let connection = {
@@ -1784,9 +1795,16 @@ impl AdbService {
             .map(|duration| duration.as_secs() as u32)
             .unwrap_or(0);
         debug!(%target, path = %apk_path.display(), "Pushing APK via in-process sync");
-        sync_send_from(&mut *connection, remote_path, &mut apk, 0o644, mtime)
-            .await
-            .with_context(|| format!("Failed to push {} to {target}", apk_path.display()))?;
+        sync_send_from_progress(
+            &mut *connection,
+            remote_path,
+            &mut apk,
+            0o644,
+            mtime,
+            &mut *on_bytes,
+        )
+        .await
+        .with_context(|| format!("Failed to push {} to {target}", apk_path.display()))?;
 
         debug!(%target, "Running pm install");
         let output = connection
@@ -1859,12 +1877,21 @@ impl AdbService {
     /// contributes its APK plus any OBB payloads.
     #[instrument(skip(self), err)]
     pub(crate) async fn install_path_in_process(&self, path: &Path) -> Result<String> {
-        let mut result = self.install_path_in_process_inner(path).await;
+        self.install_path_in_process_progress(path, &mut |_: u64| {}).await
+    }
+
+    /// Installs a path, reporting cumulative bytes pushed.
+    pub(crate) async fn install_path_in_process_progress(
+        &self,
+        path: &Path,
+        on_bytes: &mut (dyn FnMut(u64) + Send),
+    ) -> Result<String> {
+        let mut result = self.install_path_in_process_inner(path, on_bytes).await;
         if let Err(e) = &result {
             if Self::is_transport_error(e) {
                 warn!("Install hit a transport error; retrying once");
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                result = self.install_path_in_process_inner(path).await;
+                result = self.install_path_in_process_inner(path, on_bytes).await;
             }
         }
         if let Err(e) = &result {
@@ -1876,19 +1903,27 @@ impl AdbService {
         result
     }
 
-    async fn install_path_in_process_inner(&self, path: &Path) -> Result<String> {
+    async fn install_path_in_process_inner(
+        &self,
+        path: &Path,
+        on_bytes: &mut (dyn FnMut(u64) + Send),
+    ) -> Result<String> {
         let endpoint = self
             .in_process_endpoint()
             .await
             .ok_or_else(|| anyhow!("No ADB session held; connect the headset first"))?;
 
         if path.is_file() {
-            return self.install_apk_in_process(&endpoint, path).await;
+            return self
+                .install_apk_in_process_progress(&endpoint, path, on_bytes)
+                .await;
         }
 
         let apk = Self::first_apk_in(path)
             .ok_or_else(|| anyhow!("No .apk found in {}", path.display()))?;
-        let result = self.install_apk_in_process(&endpoint, &apk).await?;
+        let result = self
+            .install_apk_in_process_progress(&endpoint, &apk, on_bytes)
+            .await?;
 
         // OBB payloads live beside the APK; push any to the package's obb dir.
         let package = Self::package_hint_for(path).unwrap_or_else(|| {

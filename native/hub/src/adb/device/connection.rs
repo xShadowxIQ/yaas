@@ -291,6 +291,24 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     R: tokio::io::AsyncRead + Unpin,
 {
+    sync_send_from_progress(connection, path, reader, mode, mtime, &mut |_| {}).await
+}
+
+/// Same as [`sync_send_from`] but reports cumulative bytes pushed, so a
+/// multi-gigabyte APK shows movement instead of sitting at 0%.
+pub(crate) async fn sync_send_from_progress<S, R, F>(
+    connection: &mut AdbConnection<S>,
+    path: &str,
+    reader: &mut R,
+    mode: u32,
+    mtime: u32,
+    on_bytes: &mut F,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(u64) + ?Sized,
+{
     use tokio::io::AsyncReadExt as _;
 
     // Sync ids go on the wire as the ASCII name in reading order ("SEND"),
@@ -314,6 +332,7 @@ where
         .await?;
 
     let mut chunk = vec![0_u8; SYNC_DATA_MAX];
+    let mut sent: u64 = 0;
     loop {
         let read = reader
             .read(&mut chunk)
@@ -329,6 +348,8 @@ where
         connection
             .write_stream(local_id, remote_id, &frame)
             .await?;
+        sent += read as u64;
+        on_bytes(sent);
     }
 
     let mut done = Vec::with_capacity(8);

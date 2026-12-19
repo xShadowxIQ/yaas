@@ -51,6 +51,29 @@ pub(crate) fn plan_local_install(path: &Path) -> LocalInstallPlan {
     }
 }
 
+/// Size of the APK that will be pushed for `path` (the file itself, or the
+/// first APK inside a sideload directory).
+pub(crate) fn apk_bytes_in(path: &Path) -> u64 {
+    if path.is_file() {
+        return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    }
+    std::fs::read_dir(path)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
+                })
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
 fn has_apk_entry(dir: &Path) -> bool {
     std::fs::read_dir(dir)
         .map(|entries| {
@@ -200,7 +223,7 @@ impl TaskManager {
     pub(super) async fn handle_install_apk(
         &self,
         apk_path: String,
-        update_progress: &impl Fn(ProgressUpdate),
+        update_progress: &(impl Fn(ProgressUpdate) + Sync),
         token: CancellationToken,
     ) -> Result<()> {
         debug!(
@@ -221,10 +244,30 @@ impl TaskManager {
                 status: TaskStatus::Running,
                 step_number: 1,
                 step_progress: Some(0.0),
-                message: "Installing over the connected headset...".into(),
+                message: "Pushing to the headset...".into(),
             });
+            let total = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let mut reported = 0_u64;
             adb_service
-                .install_path_in_process(path)
+                .install_path_in_process_progress(path, &mut |sent| {
+                    // Report every 8 MiB: a multi-gigabyte APK over USB needs
+                    // visible movement, but per-chunk updates would flood the
+                    // signal channel.
+                    if total > 0 && sent.saturating_sub(reported) >= 8 * 1024 * 1024 {
+                        reported = sent;
+                        let pct = (sent as f32 / total as f32).clamp(0.0, 1.0);
+                        update_progress(ProgressUpdate {
+                            status: TaskStatus::Running,
+                            step_number: 1,
+                            step_progress: Some(pct),
+                            message: format!(
+                                "Pushing {:.0}% of {} MiB",
+                                pct * 100.0,
+                                total / (1024 * 1024)
+                            ),
+                        });
+                    }
+                })
                 .await
                 .with_context(|| format!("In-process install of {}", path.display()))?;
             update_progress(ProgressUpdate {
@@ -277,7 +320,7 @@ impl TaskManager {
     pub(super) async fn handle_install_local_app(
         &self,
         app_path: String,
-        update_progress: &impl Fn(ProgressUpdate),
+        update_progress: &(impl Fn(ProgressUpdate) + Sync),
         token: CancellationToken,
     ) -> Result<()> {
         debug!(
@@ -297,10 +340,27 @@ impl TaskManager {
                 status: TaskStatus::Running,
                 step_number: 1,
                 step_progress: Some(0.0),
-                message: "Installing over the connected headset...".into(),
+                message: "Pushing to the headset...".into(),
             });
+            let total = crate::task::install::apk_bytes_in(path);
+            let mut reported = 0_u64;
             adb_service
-                .install_path_in_process(path)
+                .install_path_in_process_progress(path, &mut |sent| {
+                    if total > 0 && sent.saturating_sub(reported) >= 8 * 1024 * 1024 {
+                        reported = sent;
+                        let pct = (sent as f32 / total as f32).clamp(0.0, 1.0);
+                        update_progress(ProgressUpdate {
+                            status: TaskStatus::Running,
+                            step_number: 1,
+                            step_progress: Some(pct),
+                            message: format!(
+                                "Pushing {:.0}% of {} MiB",
+                                pct * 100.0,
+                                total / (1024 * 1024)
+                            ),
+                        });
+                    }
+                })
                 .await
                 .with_context(|| format!("In-process sideload install of {}", path.display()))?;
             update_progress(ProgressUpdate {
