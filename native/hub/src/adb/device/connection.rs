@@ -401,7 +401,17 @@ pub(crate) mod testing {
             };
             if !handshake_done {
                 match message.command {
-                    Command::CNXN => {}
+                    Command::CNXN => {
+                        // A real device challenges the host right after the
+                        // client's greeting: AUTH with a 20-byte token.
+                        if AdbMessage::new(Command::AUTH, 1, 0, vec![9_u8; 20])
+                            .write_to(&mut stream)
+                            .await
+                            .is_err()
+                        {
+                            return collected;
+                        }
+                    }
                     Command::AUTH => {
                         let accept = match script {
                             PeerScript::HandshakeAccept => true,

@@ -51,10 +51,16 @@ impl AdbKey {
     /// Generates a fresh 2048-bit key. CPU-heavy (seconds of pure-Rust
     /// big-integer work), so it runs on the blocking pool.
     pub(crate) async fn generate() -> Result<Self> {
-        task::spawn_blocking(|| {
+        Self::generate_with_bits(KEY_BITS).await
+    }
+
+    /// Generates a key of an arbitrary size (tests use smaller keys for
+    /// speed; the android_pubkey format requires [`KEY_BITS`]).
+    pub(crate) async fn generate_with_bits(bits: usize) -> Result<Self> {
+        task::spawn_blocking(move || {
             let mut rng = rsa::rand_core::OsRng;
-            let private = RsaPrivateKey::new(&mut rng, KEY_BITS)
-                .context("Failed to generate ADB RSA key")?;
+            let private =
+                RsaPrivateKey::new(&mut rng, bits).context("Failed to generate ADB RSA key")?;
             Ok(Self { private })
         })
         .await
@@ -181,11 +187,13 @@ impl AdbKey {
         out.extend_from_slice(&n0inv.to_le_bytes());
         words_le(&n, &mut out);
         words_le(&rr_fixed, &mut out);
-        // Public exponent (65537) as u32 LE; from its big-endian encoding.
+        // Public exponent (65537) as u32 LE; its big-endian encoding is
+        // usually 3 bytes, so pad to 4 before the read.
         let e_bytes = self.private.e().to_bytes_be();
-        let mut e_last4 = [0_u8; 4];
-        e_last4.copy_from_slice(&e_bytes[e_bytes.len() - 4..]);
-        out.extend_from_slice(&u32::from_be_bytes(e_last4).to_le_bytes());
+        let mut e_be4 = [0_u8; 4];
+        let e_start = 4usize.saturating_sub(e_bytes.len());
+        e_be4[e_start..].copy_from_slice(&e_bytes);
+        out.extend_from_slice(&u32::from_be_bytes(e_be4).to_le_bytes());
         debug_assert_eq!(out.len(), ANDROID_PUBKEY_ENCODED_SIZE);
         out
     }
