@@ -38,6 +38,13 @@ pub(crate) struct InstalledPackage {
     is_package_renamed: bool,
 }
 
+impl InstalledPackage {
+    /// Package identifier (e.g. `com.example.app`).
+    pub(crate) fn package_name(&self) -> &str {
+        &self.package_name
+    }
+}
+
 /// Parses the output of list_apps.dex command
 pub(crate) fn parse_list_apps_dex(
     dex_output: &str,

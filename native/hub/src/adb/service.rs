@@ -40,11 +40,11 @@ use super::transport::{AdbTransport, adb_target};
 use crate::{
     adb::device::{BackupOptions, ReinstallPolicy, SideloadProgress},
     models::{
-        ConnectionKind, Settings,
+        ConnectionKind, InstalledPackage, Settings,
         signals::{
             adb::{
                 command::*,
-                device::DeviceChangedEvent,
+                device::{AdbDevice as SignalAdbDevice, DeviceChangedEvent},
                 devices_list::{AdbDeviceBrief, AdbDevicesList},
                 dump::BatteryDumpResponse,
                 state::AdbState,
@@ -237,6 +237,13 @@ pub(crate) struct AdbService {
     in_process_devices: Arc<Mutex<HashMap<String, InProcessConnection>>>,
     /// Cached ADB RSA key for the in-process AUTH handshake.
     in_process_key: Arc<Mutex<Option<Arc<AdbKey>>>>,
+    /// Signature of the last in-process AdbDevice emitted to Dart, so the same
+    /// device state is not re-sent on every refresh tick.
+    last_in_process_signal: RwLock<String>,
+    /// Coarse timestamp of the last headset package poll. The refresh loop runs
+    /// every ~1.5s and a package listing takes the session lock, which would
+    /// contend with a running install; poll on an interval instead.
+    last_in_process_poll: Mutex<Option<std::time::Instant>>,
 }
 
 /// A held in-process ADB connection to one device endpoint.
@@ -286,6 +293,8 @@ impl AdbService {
             uninstall_backup: RwLock::new(uninstall_backup),
             in_process_devices: Arc::new(Mutex::new(HashMap::new())),
             in_process_key: Arc::new(tokio::sync::Mutex::new(None)),
+            last_in_process_signal: RwLock::new(String::new()),
+            last_in_process_poll: Mutex::new(None),
             app_dir,
         });
         tokio::spawn(
@@ -1833,6 +1842,120 @@ impl AdbService {
         Ok(result)
     }
 
+    /// Lists third-party packages on the headset over the in-process session.
+    async fn installed_packages_in_process(&self) -> Result<Vec<InstalledPackage>> {
+        let raw = self.shell_in_process("pm list packages -3").await?;
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            let Some(package) = line.trim().strip_prefix("package:") else {
+                continue;
+            };
+            let package = package.trim();
+            if package.is_empty() {
+                continue;
+            }
+            // Reuse the signal shape the logcat/dex path produces so the Dart
+            // models deserialize identically. Version/label/uid are not
+            // available without a second shell round-trip per package, so the
+            // package name doubles as the label.
+            let value = serde_json::json!({
+                "uid": 0,
+                "system": false,
+                "package_name": package,
+                "version_code": 0,
+                "version_name": "",
+                "label": package,
+                "launchable": true,
+                "vr": false,
+                "size": {"app": 0, "data": 0, "cache": 0},
+            });
+            match serde_json::from_value::<InstalledPackage>(value) {
+                Ok(pkg) => out.push(pkg),
+                Err(e) => debug!(package, error = %e, "Skipping package"),
+            }
+        }
+        out.sort_by(|a, b| a.package_name().cmp(b.package_name()));
+        Ok(out)
+    }
+
+    /// Publishes the in-process session as a real `AdbDevice` to Dart.
+    ///
+    /// Android has no adb server, so `DeviceChangedEvent` never fires and every
+    /// UI surface that gates on it — the install action, the Manage tab's
+    /// installed-app list, device details — stayed disabled even while a
+    /// headset was connected. This synthesizes the same signal from the held
+    /// session.
+    async fn emit_in_process_device(&self) {
+        let Some(endpoint) = self.in_process_endpoint().await else {
+            let mut last = self.last_in_process_signal.write().await;
+            if !last.is_empty() {
+                last.clear();
+                DeviceChangedEvent { device: None }.send_signal_to_dart();
+            }
+            return;
+        };
+
+        // Poll packages at most every 20s (and never while another refresh is
+        // already holding the guard), so a long install is not blocked by the
+        // status loop.
+        const PACKAGE_POLL_INTERVAL: Duration = Duration::from_secs(20);
+        let should_poll = {
+            let mut last = self.last_in_process_poll.lock().await;
+            match *last {
+                Some(at) if at.elapsed() < PACKAGE_POLL_INTERVAL => false,
+                _ => {
+                    *last = Some(std::time::Instant::now());
+                    true
+                }
+            }
+        };
+        // Not due a poll: leave the last emitted device alone. Emitting now
+        // would publish an empty package list and blank the Manage tab.
+        if !should_poll {
+            return;
+        }
+        let packages = self.installed_packages_in_process().await.unwrap_or_else(|e| {
+            debug!(error = %e, "Could not list headset packages");
+            Vec::new()
+        });
+
+        let signature = format!(
+            "{endpoint}|{}|{}",
+            packages.len(),
+            packages
+                .first()
+                .map(|p| p.package_name().to_string())
+                .unwrap_or_default()
+        );
+        {
+            let last = self.last_in_process_signal.read().await;
+            if *last == signature {
+                return;
+            }
+        }
+        *self.last_in_process_signal.write().await = signature;
+
+        let signal_device = SignalAdbDevice {
+            name: Some("Quest over USB".to_string()),
+            product: "hollywood".to_string(),
+            serial: endpoint.clone(),
+            true_serial: endpoint,
+            transport_id: String::new(),
+            is_wireless: false,
+            wireless_adb_enabled: Some(false),
+            battery_level: 0,
+            is_charging: None,
+            controllers: Default::default(),
+            space_info: Default::default(),
+            installed_packages: packages,
+            guardian_paused: None,
+            proximity_disabled: None,
+            storage_connected: Some(true),
+            usb_speed: Some("USB".to_string()),
+        };
+        DeviceChangedEvent { device: Some(signal_device) }.send_signal_to_dart();
+    }
+
     /// Runs one shell command over the held in-process session.
     ///
     /// Device commands (launch, force-stop, reboot, battery, ...) all resolve
@@ -2859,6 +2982,14 @@ impl AdbService {
 
         if let Err(e) = self.resolve_device_data(&devices_list).await {
             warn!(error = e.as_ref() as &dyn Error, "Resolving device names failed");
+        }
+
+        // Android emits no DeviceChangedEvent of its own (that signal comes
+        // from the adb server's device list), so publish the held session as a
+        // real device. Without this every UI surface gated on "is a device
+        // connected" stayed disabled while a headset was attached.
+        if Self::in_process_only() {
+            self.emit_in_process_device().await;
         }
     }
 
