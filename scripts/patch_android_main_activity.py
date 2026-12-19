@@ -23,6 +23,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.database.Cursor
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -39,6 +44,9 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import {pkg}.R
 
 // ============================================================
@@ -161,12 +169,126 @@ class DownloadForegroundService : Service() {{
 }}
 
 // ============================================================
+// UsbAdbBridge: exposes a wired headset's ADB bulk endpoints as a
+// loopback TCP socket, so the Rust in-process ADB client can drive it
+// with no adb binary, no adb server and no AOA handshake.
+//
+// The phone is the USB host here: we claim the device's ADB interface
+// (class 0xFF / subclass 0x42 / protocol 0x01) and pump its bulk IN/OUT
+// endpoints in both directions. Framing, AUTH and sync all stay in Rust.
+// ============================================================
+class UsbAdbBridge(
+    private val connection: UsbDeviceConnection,
+    private val epIn: UsbEndpoint,
+    private val epOut: UsbEndpoint,
+    private val onClosed: () -> Unit,
+) {{
+    companion object {{
+        private const val TAG = "YaasUsbAdb"
+        private const val READ_TIMEOUT_MS = 200
+        private const val PUMP_BUF = 16 * 1024
+    }}
+
+    @Volatile private var running = true
+    private var serverSocket: ServerSocket? = null
+    private var clientSocket: Socket? = null
+    private var acceptThread: Thread? = null
+    private var pumpThread: Thread? = null
+
+    /// Starts a single-connection loopback listener. Returns the TCP port the
+    /// Rust side should connect to (`usb:<port>` endpoint form).
+    fun start(): Int {{
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        serverSocket = server
+        acceptThread = Thread({{
+            try {{
+                val socket = server.accept()
+                socket.tcpNoDelay = true
+                clientSocket = socket
+                val input = socket.getInputStream()
+                val output = socket.getOutputStream()
+
+                // Device -> socket (bulk IN).
+                pumpThread = Thread({{
+                    val buf = ByteArray(PUMP_BUF)
+                    while (running) {{
+                        var n = connection.bulkTransfer(epIn, buf, buf.size, READ_TIMEOUT_MS)
+                        if (n < 0) {{
+                            if (n == -1) continue
+                            // A failed transfer is not fatal unless the
+                            // device is gone; keep retrying like the desktop
+                            // transport does.
+                            continue
+                        }}
+                        if (n == 0) continue
+                        try {{
+                            output.write(buf, 0, n)
+                            output.flush()
+                        }} catch (e: Exception) {{
+                            Log.w(TAG, "socket write failed: ${{e.message}}")
+                            break
+                        }}
+                    }}
+                    close()
+                }}, "yaas-usb-in").apply {{ isDaemon = true; start() }}
+
+                // Socket -> device (bulk OUT).
+                // Write in chunks of at most maxPacket so bulkTransfer does not
+                // reject an oversized buffer on low-speed endpoints.
+                val maxPacket = if (epOut.maxPacketSize > 0) epOut.maxPacketSize else 16384
+                val chunk = minOf(maxPacket, 16384)
+                val outBuf = ByteArray(chunk)
+                while (running) {{
+                    val n = try {{
+                        input.read(outBuf, 0, outBuf.size)
+                    }} catch (e: Exception) {{
+                        Log.w(TAG, "socket read failed: ${{e.message}}")
+                        -1
+                    }}
+                    if (n <= 0) break
+                    var offset = 0
+                    while (offset < n && running) {{
+                        val len = minOf(chunk, n - offset)
+                        val written = connection.bulkTransfer(epOut, outBuf, offset, len, 500)
+                        if (written <= 0) {{
+                            Log.w(TAG, "bulk OUT short write ($written)")
+                            break
+                        }}
+                        offset += written
+                    }}
+                }}
+                close()
+            }} catch (e: Exception) {{
+                Log.w(TAG, "bridge accept loop ended: ${{e.message}}")
+            }} finally {{
+                onClosed()
+            }}
+        }}, "yaas-usb-accept").apply {{ isDaemon = true; start() }}
+        return server.localPort
+    }}
+
+    fun close() {{
+        if (!running) return
+        running = false
+        try {{ serverSocket?.close() }} catch (_: Exception) {{}}
+        try {{ clientSocket?.close() }} catch (_: Exception) {{}}
+        try {{ acceptThread?.interrupt() }} catch (_: Exception) {{}}
+        try {{ pumpThread?.interrupt() }} catch (_: Exception) {{}}
+        try {{ connection.close() }} catch (_: Exception) {{}}
+        serverSocket = null
+        clientSocket = null
+    }}
+}}
+
+// ============================================================
 // MainActivity with multicast lock + MethodChannels
 // ============================================================
 class MainActivity : FlutterActivity() {{
     companion object {{
         private const val DOWNLOADS_CHANNEL = "yaas/downloads"
         private const val STORAGE_CHANNEL = "yaas/storage"
+        private const val USB_CHANNEL = "yaas/usb"
+        private const val USB_PERMISSION_ACTION = "io.github.skrimix.yaas.yaas.USB_PERMISSION"
         private const val PICK_DIRECTORY_REQUEST = 4242
         private const val TAG = "YaasMainActivity"
         private const val FILE_PROVIDER_AUTHORITY = "io.github.skrimix.yaas.yaas.fileprovider"
@@ -175,8 +297,124 @@ class MainActivity : FlutterActivity() {{
     private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
     private var downloadsChannel: MethodChannel? = null
     private var storageChannel: MethodChannel? = null
+    private var usbChannel: MethodChannel? = null
     private var pendingPickDirectoryResult: MethodChannel.Result? = null
     private var grantedTreeUri: Uri? = null
+    private var usbBridge: UsbAdbBridge? = null
+    private var pendingUsbResult: MethodChannel.Result? = null
+    private var usbPermissionReceiver: android.content.BroadcastReceiver? = null
+
+    /// Asks the system for permission to talk to `device`; the result lands
+    /// in the ACTION_USB_PERMISSION broadcast registered in onCreate.
+    private fun requestUsbPermission(
+        usbManager: UsbManager,
+        device: UsbDevice,
+        result: MethodChannel.Result,
+    ) {{
+        pendingUsbResult = result
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {{
+            PendingIntent.FLAG_MUTABLE
+        }} else {{
+            0
+        }}
+        val intent = Intent(USB_PERMISSION_ACTION).setPackage(packageName)
+        val pi = PendingIntent.getBroadcast(this, 0, intent, flags)
+        usbManager.requestPermission(device, pi)
+    }}
+
+    /// Registers the USB permission broadcast receiver once, in onCreate.
+    private fun registerUsbPermissionReceiver() {{
+        if (usbPermissionReceiver != null) return
+        val receiver = object : android.content.BroadcastReceiver() {{
+            override fun onReceive(ctx: Context?, intent: Intent?) {{
+                if (intent?.action != USB_PERMISSION_ACTION) return
+                val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {{
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                }} else {{
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                }}
+                val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                val pending = pendingUsbResult
+                pendingUsbResult = null
+                if (!granted) {{
+                    pending?.error("permission_denied", "User denied USB access", null)
+                    return
+                }}
+                if (pending != null) {{
+                    openUsbAdb(device, pending)
+                }}
+            }}
+        }}
+        usbPermissionReceiver = receiver
+        val filter = android.content.IntentFilter(USB_PERMISSION_ACTION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {{
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        }} else {{
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(receiver, filter)
+        }}
+    }}
+
+    /// Finds the ADB interface on a USB device: class 0xFF (vendor),
+    /// subclass 0x42, protocol 0x01 — what Android/Quest expose for adb.
+    private fun findAdbInterface(device: UsbDevice): Triple<Int, UsbEndpoint, UsbEndpoint>? {{
+        for (i in 0 until device.interfaceCount) {{
+            val intf = device.getInterface(i)
+            if (intf.interfaceClass == UsbConstants.USB_CLASS_VENDOR_SPEC &&
+                intf.interfaceSubclass == 0x42 &&
+                intf.interfaceProtocol == 0x01
+            ) {{
+                var epIn: UsbEndpoint? = null
+                var epOut: UsbEndpoint? = null
+                for (e in 0 until intf.endpointCount) {{
+                    val ep = intf.getEndpoint(e)
+                    if (ep.type != UsbConstants.USB_ENDPOINT_XFER_BULK) continue
+                    if (ep.direction == UsbConstants.USB_DIR_IN) epIn = ep else epOut = ep
+                }}
+                if (epIn != null && epOut != null) return Triple(i, epIn, epOut)
+            }}
+        }}
+        return null
+    }}
+
+    /// Opens the wired headset and starts the USB<->TCP bridge.
+    /// Returns the loopback port to hand to Rust as a `usb:<port>` endpoint.
+    private fun openUsbAdb(device: UsbDevice?, result: MethodChannel.Result) {{
+        val usbManager = applicationContext.getSystemService(Context.USB_SERVICE) as UsbManager
+        val target = device
+            ?: usbManager.deviceList.values.firstOrNull {{ findAdbInterface(it) != null }}
+        if (target == null) {{
+            result.error("no_device", "No USB device with an ADB interface is attached", null)
+            return
+        }}
+        if (!usbManager.hasPermission(target)) {{
+            // The system shows a "Allow YAAS to access this USB device?"
+            // dialog; the broadcast below carries the answer.
+            requestUsbPermission(usbManager, target, result)
+            return
+        }}
+        val found = findAdbInterface(target)
+        if (found == null) {{
+            result.error("no_adb_interface", "Device ${{target.deviceName}} has no ADB interface", null)
+            return
+        }}
+        val (index, epIn, epOut) = found
+        val connection = usbManager.openDevice(target)
+        if (connection == null || !connection.claimInterface(target.getInterface(index), true)) {{
+            connection?.close()
+            result.error("open_failed", "Could not open/claim the ADB interface", null)
+            return
+        }}
+        usbBridge?.close()
+        val bridge = UsbAdbBridge(connection, epIn, epOut) {{
+            Log.i("YaasUsbAdb", "bridge closed")
+        }}
+        usbBridge = bridge
+        val port = bridge.start()
+        Log.i("YaasUsbAdb", "bridge listening on usb:$port for ${{target.deviceName}}")
+        result.success(port)
+    }}
 
     override fun onCreate(savedInstanceState: Bundle?) {{
         super.onCreate(savedInstanceState)
@@ -193,6 +431,10 @@ class MainActivity : FlutterActivity() {{
         grantedTreeUri = getSharedPreferences("yaas_storage", MODE_PRIVATE)
             .getString("granted_tree_uri", null)
             ?.let {{ Uri.parse(it) }}
+
+        // Wired USB-C headset (#13): the permission dialog's answer arrives
+        // as a broadcast, so the receiver must exist before any request.
+        registerUsbPermissionReceiver()
     }}
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {{
@@ -275,6 +517,38 @@ class MainActivity : FlutterActivity() {{
                     }} else {{
                         openPath(path, result)
                     }}
+                }}
+                else -> result.notImplemented()
+            }}
+        }}
+
+        // yaas/usb channel - wired USB-C headset ADB bridge (#13)
+        usbChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, USB_CHANNEL)
+        usbChannel?.setMethodCallHandler {{ call, result ->
+            when (call.method) {{
+                "listUsbDevices" -> {{
+                    val usbManager = applicationContext.getSystemService(Context.USB_SERVICE) as UsbManager
+                    val devices = usbManager.deviceList.values.map {{ d ->
+                        mapOf(
+                            "deviceName" to d.deviceName,
+                            "vendorId" to d.vendorId,
+                            "productId" to d.productId,
+                            "hasAdb" to (findAdbInterface(d) != null),
+                            "hasPermission" to usbManager.hasPermission(d),
+                        )
+                    }}
+                    result.success(devices)
+                }}
+                "openUsbAdb" -> {{
+                    val name = call.argument<String>("deviceName")
+                    val usbManager = applicationContext.getSystemService(Context.USB_SERVICE) as UsbManager
+                    val device = usbManager.deviceList.values.firstOrNull {{ it.deviceName == name }}
+                    openUsbAdb(device, result)
+                }}
+                "closeUsbAdb" -> {{
+                    usbBridge?.close()
+                    usbBridge = null
+                    result.success(true)
                 }}
                 else -> result.notImplemented()
             }}
@@ -436,6 +710,10 @@ def add_runtime_notification_permission(source: str) -> str:
 
     on_destroy = """    override fun onDestroy() {
         multicastLock?.release()
+        usbBridge?.close()
+        usbBridge = null
+        usbPermissionReceiver?.let { runCatching { unregisterReceiver(it) } }
+        usbPermissionReceiver = null
         super.onDestroy()
     }
 }"""

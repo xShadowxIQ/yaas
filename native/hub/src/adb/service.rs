@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     error::Error,
     fmt,
     future::Future,
@@ -483,6 +483,11 @@ impl AdbService {
     /// Kills the ADB server
     #[instrument(level = "debug", skip(self), err)]
     async fn kill_adb_server(&self) -> Result<()> {
+        // Nothing to kill: Android has no adb server process.
+        if Self::in_process_only() {
+            self.refresh_adb_state().await;
+            return Ok(());
+        }
         info!("Killing ADB server");
         let adb_path = self.adb_path.read().await.clone();
         if let Err(e) = self.adb_host.kill_server(adb_path.as_deref()).await {
@@ -513,6 +518,37 @@ impl AdbService {
         self: Arc<AdbService>,
         sender: tokio::sync::mpsc::UnboundedSender<Vec<DeviceBrief>>,
     ) -> Result<()> {
+        // Android has no adb server to track. Poll the held in-process
+        // sessions instead and push them through the same channel, so device
+        // connect/disconnect reaches the UI exactly like a server update.
+        if Self::in_process_only() {
+            let mut last: Option<Vec<(String, DeviceState)>> = None;
+            loop {
+                self.refresh_adb_state().await;
+                let snapshot: Vec<(String, DeviceState)> = self
+                    .in_process_devices
+                    .lock()
+                    .await
+                    .keys()
+                    .map(|target| (target.clone(), DeviceState::Device))
+                    .collect();
+                if last.as_ref() != Some(&snapshot) {
+                    let briefs = snapshot
+                        .iter()
+                        .map(|(serial, state)| DeviceBrief {
+                            serial: serial.clone(),
+                            state: state.clone(),
+                        })
+                        .collect::<Vec<_>>();
+                    if sender.send(briefs).is_err() {
+                        bail!("Device update receiver dropped");
+                    }
+                    last = Some(snapshot);
+                }
+                time::sleep(Duration::from_millis(1500)).await;
+            }
+        }
+
         loop {
             debug!("Starting track_devices loop");
             self.ensure_server_running().await?;
@@ -2032,6 +2068,13 @@ impl AdbService {
     /// Attempts to connect to a Wireless ADB target discovered via mDNS.
     #[instrument(skip(self), fields(target = %display_target(addr)), err)]
     async fn try_connect_wireless_adb(&self, addr: SocketAddr) -> Result<()> {
+        // Android: the headset is reachable only over the in-process
+        // transport (there is no adb server to issue `host:connect` to).
+        if Self::in_process_only() {
+            self.in_process_connect(addr).await?;
+            self.refresh_adb_state().await;
+            return Ok(());
+        }
         self.ensure_server_running().await.ok();
 
         let target = match addr {
@@ -2255,6 +2298,13 @@ impl AdbService {
     /// Ensures the ADB server is running, starting it if necessary
     #[instrument(level = "debug", skip(self), /* fields(adb_host = ?self.adb_host) */, err)]
     async fn ensure_server_running(&self) -> Result<()> {
+        // Android has no adb binary and no server port to bind: resolving one
+        // is guaranteed to fail and logged an ERROR plus a "Failed to start
+        // ADB server on init" chain on every launch. Devices are reached over
+        // the in-process transport, so there is nothing to start here.
+        if Self::in_process_only() {
+            return Ok(());
+        }
         let _guard = self.adb_server_mutex.lock().await;
         if !self.is_server_running().await {
             info!("ADB server not running, attempting to start it");
@@ -2347,9 +2397,42 @@ impl AdbService {
         Ok(())
     }
 
+    /// Whether this build runs without a local adb server at all.
+    ///
+    /// On Android there is no `adb` executable and nothing can listen on
+    /// 127.0.0.1:5037 — every device is reached through the in-process
+    /// transport (#8). Probing/starting a server there can only fail, so the
+    /// whole server concept is replaced by the held in-process sessions.
+    ///
+    /// A runtime flag rather than `#[cfg]` so the desktop path stays compiled
+    /// and unit-testable on every target.
+    const fn in_process_only() -> bool {
+        cfg!(target_os = "android")
+    }
+
+    /// Devices currently held by the in-process transport, shaped like adb
+    /// server entries so the existing state machine can consume them.
+    async fn in_process_device_infos(&self) -> Vec<DeviceInfo> {
+        let sessions = self.in_process_devices.lock().await;
+        sessions
+            .keys()
+            .map(|target| DeviceInfo {
+                serial: target.clone(),
+                state: DeviceState::Device,
+                info: BTreeMap::new(),
+            })
+            .collect()
+    }
+
     /// Checks if the ADB server is running
     #[instrument(skip(self), level = "debug", ret)]
     async fn is_server_running(&self) -> bool {
+        // No server exists on Android; readiness is "the transport works",
+        // which the in-process sessions represent. Reporting `true` keeps
+        // `ensure_server_running` and `refresh_adb_state` on the healthy path.
+        if Self::in_process_only() {
+            return true;
+        }
         match timeout(Duration::from_millis(1000), self.adb_host.check_host_running()).await {
             Ok(Ok(_)) => true,
             Ok(Err(e)) => {
@@ -2366,6 +2449,9 @@ impl AdbService {
     /// Gets the ADB devices
     #[instrument(skip(self), level = "debug", err, ret)]
     async fn get_adb_devices(&self) -> Result<Vec<DeviceInfo>> {
+        if Self::in_process_only() {
+            return Ok(self.in_process_device_infos().await);
+        }
         let adb_host = self.adb_host.clone();
         let devices: Vec<DeviceInfo> = adb_host.devices::<Vec<_>>().await?.into_iter().collect();
         // debug!(count = devices.len(), "Got ADB devices");
@@ -2485,6 +2571,12 @@ impl AdbService {
     /// Resolves and caches device data for ready devices missing entries, then re-emits list
     #[instrument(level = "debug", skip(self), err)]
     async fn resolve_device_data(&self, devices: &[DeviceInfo]) -> Result<()> {
+        // In-process devices carry no server-side metadata to resolve, and
+        // querying the (nonexistent) server here would fail on Android.
+        if Self::in_process_only() {
+            return Ok(());
+        }
+
         let cache = self.device_data_cache.read().await;
         let current = self.try_current_device().await;
         let current_serial = current.as_ref().map(|d| d.serial.clone());

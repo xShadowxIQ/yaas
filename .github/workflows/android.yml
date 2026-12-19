@@ -142,6 +142,13 @@ jobs:
               ("android.permission.WAKE_LOCK", None),
               ("android.permission.MANAGE_EXTERNAL_STORAGE", None),
           ]
+          # Wired USB-C headset sideload (#13): the phone acts as the USB
+          # host and claims the headset's ADB interface directly, so declare
+          # host support. USB access itself is granted per-device by the
+          # system permission dialog, not by a manifest permission.
+          usb_feature = '    <uses-feature android:name="android.hardware.usb.host" android:required="false" />'
+          if 'android.hardware.usb.host' not in text:
+              text = re.sub(r"(<manifest[^>]*>)", r"\1\n" + usb_feature, text, count=1)
           block = ""
           for name, _ in wanted:
               if 'android:name="%s"' % name not in text:

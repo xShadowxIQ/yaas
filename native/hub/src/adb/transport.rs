@@ -16,9 +16,9 @@
 //! port 5555) and USB-C/AOA host access. Those need SPAKE2 pairing and
 //! device-side verification that cannot be done blind.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 /// Default ADB-over-Wi‑Fi port on Android (`WIRELESS_ADB_PORT` in
 /// `device/mod.rs`).
@@ -41,6 +41,19 @@ pub(crate) fn parse_adb_endpoint(input: &str) -> Result<SocketAddr> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         bail!("Empty ADB endpoint");
+    }
+
+    // Wired USB-C headset (#13): the Kotlin USB host bridge exposes the
+    // device's ADB bulk endpoints on a loopback TCP socket, so a `usb:<port>`
+    // target is just that port on 127.0.0.1. Same in-process transport, same
+    // AUTH handshake — only the byte path differs.
+    if let Some(port) = trimmed.strip_prefix("usb:") {
+        let port: u16 = port
+            .trim()
+            .parse()
+            .with_context(|| format!("Invalid USB bridge port in '{trimmed}'"))?;
+        ensure!(port != 0, "USB bridge port may not be 0");
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
     }
 
     if let Ok(addr) = trimmed.parse::<SocketAddr>() {
@@ -130,6 +143,22 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn parses_usb_bridge_endpoint_as_loopback() {
+        // The Kotlin USB host bridge listens on 127.0.0.1:<ephemeral>, so a
+        // wired headset is addressed exactly like a wireless one after
+        // resolution — same handshake, different byte path.
+        let addr = parse_adb_endpoint("usb:41234").expect("usb endpoint");
+        assert_eq!(addr, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41234));
+    }
+
+    #[test]
+    fn rejects_usb_endpoint_without_a_port() {
+        assert!(parse_adb_endpoint("usb:").is_err());
+        assert!(parse_adb_endpoint("usb:0").is_err());
+        assert!(parse_adb_endpoint("usb:notaport").is_err());
+    }
 
     #[test]
     fn formats_ipv4_target() {

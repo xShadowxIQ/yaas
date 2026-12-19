@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:rinf/rinf.dart';
 
@@ -44,6 +45,10 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
   String? _connectKey;
   String? _pendingEndpoint;
   String? _lastEndpoint;
+
+  /// Sentinel returned by the connect dialog when the user picks "Use USB"
+  /// instead of typing an address.
+  static const String _usbSentinel = '__yaas_usb__';
   bool _inProcessConnected = false;
   String? _installKey;
 
@@ -175,6 +180,81 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
     SideloadUtils.installApp(path, isDirectory);
   }
 
+  /// Opens the wired USB-C bridge and connects over it.
+  ///
+  /// The Kotlin side claims the headset's ADB interface and pumps its bulk
+  /// endpoints to a loopback socket; Rust then dials that port exactly like a
+  /// wireless endpoint. No IP, no adb server, no adb binary.
+  Future<void> _connectOverUsb() async {
+    final channel = const MethodChannel('yaas/usb');
+    final key = 'install-to-headset-usb-${DateTime.now().microsecondsSinceEpoch}';
+    setState(() {
+      _connectKey = key;
+      _busy = true;
+    });
+    try {
+      final devices = await channel.invokeListMethod<Map<dynamic, dynamic>>(
+        'listUsbDevices',
+      );
+      final adb = (devices ?? const [])
+          .where((d) => d['hasAdb'] == true)
+          .toList(growable: false);
+      if (adb.isEmpty) {
+        if (!mounted) return;
+        setState(() => _busy = false);
+        _showDialog(
+          'No headset found on USB',
+          'Plug the headset in with a data-capable USB-C cable and enable '
+          'Developer Mode + USB debugging inside the headset, then try again.',
+        );
+        return;
+      }
+      final port = await channel.invokeMethod<int>('openUsbAdb', {
+        'deviceName': adb.first['deviceName'],
+      });
+      if (port == null) {
+        throw StateError('USB bridge did not return a port');
+      }
+      final endpoint = 'usb:$port';
+      if (!mounted) return;
+      setState(() {
+        _lastEndpoint = endpoint;
+        _pendingEndpoint = endpoint;
+        _inProcessConnected = true;
+        _busy = false;
+      });
+      AdbRequest(
+        command: AdbCommandConnectWireless(value: endpoint),
+        commandKey: key,
+      ).sendSignalToRust();
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      _showDialog('USB connection failed', e.message ?? e.code);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      _showDialog('USB connection failed', '$e');
+    }
+  }
+
+  void _showDialog(String title, String body) {
+    if (!mounted) return;
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: Text(body),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(AppLocalizations.of(context).commonClose),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _promptAndConnect() async {
     final l10n = AppLocalizations.of(context);
     final deviceState = context.read<DeviceState>();
@@ -195,6 +275,15 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
             onPressed: () => Navigator.of(context).pop(),
             child: Text(l10n.commonCancel),
           ),
+          // Wired: the headset is reachable over the USB-C cable with no IP
+          // at all. The Kotlin side claims the device's ADB interface and
+          // exposes it on a loopback port; Rust treats it as `usb:<port>`.
+          if (Platform.isAndroid)
+            TextButton.icon(
+              onPressed: () => Navigator.of(context).pop(_usbSentinel),
+              icon: const Icon(Icons.usb),
+              label: const Text('Use USB'),
+            ),
           FilledButton(
             onPressed: () => Navigator.of(context).pop(controller.text),
             child: Text(l10n.connectHeadsetAction),
@@ -206,6 +295,10 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
     if (!mounted) return;
     final target = endpoint?.trim() ?? '';
     if (target.isEmpty) return;
+    if (target == _usbSentinel) {
+      await _connectOverUsb();
+      return;
+    }
     final key = 'install-to-headset-connect-${DateTime.now().microsecondsSinceEpoch}';
     setState(() {
       _connectKey = key;
