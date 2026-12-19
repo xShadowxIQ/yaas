@@ -51,27 +51,36 @@ pub(crate) fn plan_local_install(path: &Path) -> LocalInstallPlan {
     }
 }
 
-/// Size of the APK that will be pushed for `path` (the file itself, or the
-/// first APK inside a sideload directory).
+/// Total bytes an in-process install will push for `path`: the APK plus every
+/// OBB payload (recursively — packs nest them under `Android/obb/<pkg>/`).
+///
+/// The progress bar divides by this, so excluding OBBs would push the reported
+/// percentage past 100% during the OBB phase.
 pub(crate) fn apk_bytes_in(path: &Path) -> u64 {
     if path.is_file() {
         return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     }
-    std::fs::read_dir(path)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
-                })
-                .and_then(|p| std::fs::metadata(p).ok())
-                .map(|m| m.len())
-                .unwrap_or(0)
-        })
-        .unwrap_or(0)
+    let mut total: u64 = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if child.is_dir() {
+                stack.push(child);
+                continue;
+            }
+            let interesting = child.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("apk") || ext.eq_ignore_ascii_case("obb")
+            });
+            if interesting {
+                total += std::fs::metadata(&child).map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    total
 }
 
 fn has_apk_entry(dir: &Path) -> bool {

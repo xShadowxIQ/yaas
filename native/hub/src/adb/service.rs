@@ -1868,6 +1868,34 @@ impl AdbService {
         Self::in_process_only()
     }
 
+    /// Every `.obb` under `root`, at any depth.
+    ///
+    /// Sideload packs nest them (`Android/obb/<pkg>/main.1....obb`) or keep a
+    /// flat `obb/` folder, so a top-level scan silently installed the APK and
+    /// left the game without its data.
+    fn collect_obbs(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let child = entry.path();
+                if child.is_dir() {
+                    stack.push(child);
+                } else if child
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("obb"))
+                {
+                    found.push(child);
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
     /// Returns the first `.apk` in `dir`, or None.
     fn first_apk_in(dir: &Path) -> Option<PathBuf> {
         std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
@@ -1958,35 +1986,73 @@ impl AdbService {
 
         let apk = Self::first_apk_in(path)
             .ok_or_else(|| anyhow!("No .apk found in {}", path.display()))?;
+        let obbs = Self::collect_obbs(path);
+        let apk_size = std::fs::metadata(&apk).map(|m| m.len()).unwrap_or(0);
+        let obb_total: u64 = obbs
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum();
+
+        info!(
+            apk = %apk.display(),
+            apk_bytes = apk_size,
+            obb_count = obbs.len(),
+            obb_bytes = obb_total,
+            "In-process install plan"
+        );
+
         let result = self
             .install_apk_in_process_progress(&endpoint, &apk, on_bytes)
             .await?;
 
-        // OBB payloads live beside the APK; push any to the package's obb dir.
+        // OBBs go AFTER the APK is fully installed, so a failed game install
+        // never leaves orphaned multi-gigabyte data on the headset.
+        if obbs.is_empty() {
+            info!("No OBB payloads in this sideload folder");
+            return Ok(result);
+        }
+
         let package = Self::package_hint_for(path).unwrap_or_else(|| {
             path.file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default()
         });
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("obb")) {
-                    if let Some(name) = p.file_name() {
-                        self.push_file_in_process(
-                            &endpoint,
-                            &p,
-                            &format!(
-                                "/sdcard/Android/obb/{}/{}",
-                                package,
-                                name.to_string_lossy()
-                            ),
-                        )
-                        .await?;
-                    }
-                }
-            }
+        info!(%package, count = obbs.len(), "APK installed; pushing OBB payloads");
+
+        let mut obb_pushed: u64 = 0;
+        for (index, obb) in obbs.iter().enumerate() {
+            let name = obb
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("payload-{index}.obb"));
+            // Preserve an `Android/obb/...` layout if the pack already has one;
+            // otherwise place it under the package's own obb directory.
+            let relative = obb
+                .strip_prefix(path)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| name.clone());
+            let remote = if relative.contains("Android/obb/") {
+                format!("/sdcard/{relative}")
+            } else {
+                format!("/sdcard/Android/obb/{package}/{name}")
+            };
+            let bytes = std::fs::metadata(obb).map(|m| m.len()).unwrap_or(0);
+            info!(
+                file = %name,
+                index = index + 1,
+                of = obbs.len(),
+                bytes,
+                remote = %remote,
+                "Pushing OBB payload"
+            );
+            let base = apk_size + obb_pushed;
+            self.push_file_in_process_with_progress(&endpoint, obb, &remote, base, on_bytes)
+                .await?;
+            obb_pushed += bytes;
+            info!(file = %name, "OBB payload pushed");
         }
+        info!(count = obbs.len(), "All OBB payloads pushed");
         Ok(result)
     }
 
@@ -2290,6 +2356,49 @@ impl AdbService {
             bail!("Headset uninstall failed: {text}");
         }
         Ok(text)
+    }
+
+    /// Pushes one local file, reporting cumulative bytes offset by `base` so
+    /// the task bar keeps moving from the APK into the OBB payloads.
+    async fn push_file_in_process_with_progress(
+        &self,
+        endpoint: &str,
+        local: &Path,
+        remote: &str,
+        base: u64,
+        on_bytes: &mut (dyn FnMut(u64) + Send),
+    ) -> Result<()> {
+        let addr = crate::adb::transport::parse_adb_endpoint(endpoint)?;
+        let target = adb_target(addr);
+        let connection = {
+            let devices = self.in_process_devices.lock().await;
+            devices
+                .get(&target)
+                .cloned()
+                .ok_or_else(|| anyhow!("Not connected to {target}"))?
+        };
+        let mut connection = connection.connection.lock().await;
+        let parent = remote.rsplit_once('/').map(|(p, _)| p).unwrap_or("/");
+        let _ = connection.shell(&format!("mkdir -p {parent}")).await;
+        let mut file = tokio::fs::File::open(local)
+            .await
+            .with_context(|| format!("Failed to open {}", local.display()))?;
+        let mtime = std::fs::metadata(local)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        sync_send_from_progress(
+            &mut *connection,
+            remote,
+            &mut file,
+            0o644,
+            mtime,
+            &mut |sent| on_bytes(base + sent),
+        )
+        .await
+        .with_context(|| format!("Failed to push {} to {target}", local.display()))
     }
 
     /// Pushes one local file to an absolute path on the device.
