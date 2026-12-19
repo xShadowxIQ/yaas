@@ -33,6 +33,13 @@ SIGNING_BLOCK = '''
             keyPassword = keystoreProperties["keyPassword"] as String
             storeFile = file(keystoreProperties["storeFile"] as String)
             storePassword = keystoreProperties["storePassword"] as String
+            // Sign with every scheme the platform supports. AGP drops v1 for
+            // minSdk >= 24, but several OEM installers and file managers still
+            // reject a v2-only APK ("package appears to be invalid"), so emit
+            // v1 as well. v3 covers API 28+ key rotation metadata.
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 '''
