@@ -283,16 +283,23 @@ jobs:
           # installs on any device, so there is never a "wrong package" file to
           # pick, and it is one packaging pass instead of two.
           # Dispatch with full=true to ALSO emit the small per-ABI splits.
+          # Each ABI is a full, separate Rust + Dart compile, and that compile
+          # is ~17 of this job's ~20 minutes. x86_64 only ever runs on
+          # emulators/Waydroid, so the default universal APK carries the two
+          # ABIs real hardware uses: arm64-v8a and armeabi-v7a.
+          # Dispatch with full=true for all three ABIs plus the per-ABI splits.
           if [ "${{ inputs.full }}" = "true" ]; then
-            echo "FULL BUILD: universal + per-ABI splits"
+            echo "FULL BUILD: arm64 + armeabi + x86_64, universal and splits"
             build_apks() {
               flutter build apk --release --build-number="$CODE" || return 1
               flutter build apk --release --split-per-abi --build-number="$CODE" || return 1
             }
           else
-            echo "UNIVERSAL BUILD: all ABIs in one APK"
+            echo "FAST UNIVERSAL: android-arm + android-arm64 (no x86_64)"
             build_apks() {
-              flutter build apk --release --build-number="$CODE" || return 1
+              flutter build apk --release \
+                --target-platform=android-arm,android-arm64 \
+                --build-number="$CODE" || return 1
             }
           fi
           for attempt in 1 2 3; do
@@ -366,9 +373,13 @@ jobs:
                   if n.startswith("lib/") and n.endswith(".so")}
           abis = {a for a in libs if a.startswith(("arm64", "armeabi", "x86"))}
           print("ABIs with native libs:", sorted(abis))
-          # Both modes must ship all ABIs: the default universal APK contains
-          # them, and a full build emits the splits alongside.
-          expected = ("arm64-v8a", "armeabi-v7a", "x86_64")
+          # Default builds target real hardware (arm64 + armeabi); a full build
+          # additionally carries x86_64 for emulators.
+          expected = (
+              ("arm64-v8a", "armeabi-v7a", "x86_64")
+              if full
+              else ("arm64-v8a", "armeabi-v7a")
+          )
           missing = [a for a in expected
                      if not any(n.startswith("lib/%s/" % a) and "libhub.so" in n
                                 for n in names)]
