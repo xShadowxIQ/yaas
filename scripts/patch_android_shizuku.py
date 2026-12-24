@@ -54,11 +54,12 @@ def patch_gradle(android_dir: str) -> bool:
             return False
         match = re.search(r"dependencies\s*\{", text)
         if match is None:
-            print("no dependencies block in", gradle_path, file=sys.stderr)
-            print(text[:1200], file=sys.stderr)
-            return False
-        at = match.end()
-        text = text[:at] + "\n    " + DEPS + text[at:]
+            # Flutter 3.47's app/build.gradle.kts template has no dependencies
+            # block; appending a top-level one is valid Kotlin DSL.
+            text = text.rstrip() + "\n\ndependencies {\n    " + DEPS + "\n}\n"
+        else:
+            at = match.end()
+            text = text[:at] + "\n    " + DEPS + text[at:]
         with open(gradle_path, "w", encoding="utf-8") as handle:
             handle.write(text)
         return True
