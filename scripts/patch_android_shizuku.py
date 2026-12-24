@@ -43,6 +43,17 @@ SERVICE_AIDL = '''interface IYaasShizukuService {
 }
 '''
 
+# Kotlin must not compile before AIDL has generated the Java stubs for the
+# UserService binder and its progress callback.
+GRADLE_TASK_DEPS = '''
+tasks.matching { it.name == "compileReleaseKotlin" }.configureEach {
+    dependsOn("compileReleaseAidl")
+}
+tasks.matching { it.name == "compileDebugKotlin" }.configureEach {
+    dependsOn("compileDebugAidl")
+}
+'''
+
 
 def patch_manifest(manifest_path: str) -> bool:
     with open(manifest_path, encoding="utf-8") as handle:
@@ -106,7 +117,7 @@ def patch_gradle(android_dir: str) -> bool:
             at = match.end()
             text = text[:at] + "\n    " + DEPS + text[at:]
         with open(gradle_path, "w", encoding="utf-8") as handle:
-            handle.write(text)
+            handle.write(text.rstrip() + GRADLE_TASK_DEPS)
         return True
     return False
 
