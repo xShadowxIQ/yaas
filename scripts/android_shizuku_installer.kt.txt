@@ -1,4 +1,27 @@
 // ============================================================
+// YaasShizukuService: runs inside Shizuku's server process as
+// shell (UID 2000), where `pm install` and /sdcard/Android/obb/
+// writes are allowed. Shizuku v13 removed the public newProcess(),
+// so a UserService + AIDL callback is the supported way to stream
+// a long-running shell command's output.
+// ============================================================
+class YaasShizukuService : Service() {
+    private val binder = object : IYaasShizukuService.Stub() {
+        override fun runShell(script: String, cb: IYaasShizukuCallback?): Int {
+            val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", script))
+            process.inputStream.bufferedReader().useLines { lines ->
+                lines.forEach { line -> cb?.onLine(line) }
+            }
+            val err = process.errorStream.bufferedReader().use { it.readText() }
+            if (err.isNotBlank()) cb?.onLine("STDERR ${err.take(400)}")
+            return process.waitFor()
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+}
+
+// ============================================================
 // YaasShizukuInstaller: on-device Quest installs via shizuku4quest
 //
 // A standalone Quest runs YAAS itself; there is no phone acting as an ADB
@@ -15,6 +38,10 @@ object YaasShizukuInstaller {
     private var activity: MainActivity? = null
     private var pendingPermissionResult: MethodChannel.Result? = null
     private var running = false
+    private var userService: IYaasShizukuService? = null
+    private var userServiceConnection: android.content.ServiceConnection? = null
+    private var userServiceArgs: Shizuku.UserServiceArgs? = null
+    private val userServiceLock = Any()
 
     private val permissionListener =
         Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
@@ -68,6 +95,16 @@ object YaasShizukuInstaller {
 
     fun detach() {
         runCatching { Shizuku.removeRequestPermissionResultListener(permissionListener) }
+        synchronized(userServiceLock) {
+            val args = userServiceArgs
+            val conn = userServiceConnection
+            if (args != null && conn != null) {
+                runCatching { Shizuku.unbindUserService(args, conn, true) }
+            }
+            userServiceArgs = null
+            userServiceConnection = null
+            userService = null
+        }
         channel = null
         activity = null
     }
@@ -106,8 +143,8 @@ object YaasShizukuInstaller {
     }
 
     private fun status(activity: MainActivity): Map<String, Any> {
-        val version = runCatching { Shizuku.pingBinder() }.getOrDefault(0)
-        val granted = version > 0 && runCatching {
+        val available = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        val granted = available && runCatching {
             Shizuku.checkSelfPermission() == android.content.pm.PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
         val model = (android.os.Build.MODEL ?: "") + " " + (android.os.Build.PRODUCT ?: "")
@@ -115,17 +152,17 @@ object YaasShizukuInstaller {
             activity.packageManager.hasSystemFeature("android.hardware.vr.headtracking")
         val isQuest = model.contains("quest", true) || vrHeadTracking
         return mapOf(
-            "available" to (version > 0),
+            "available" to available,
             "permissionGranted" to granted,
-            "version" to version,
+            "version" to runCatching { Shizuku.getVersion() }.getOrDefault(0),
             "isQuest" to isQuest,
             "model" to (android.os.Build.MODEL ?: ""),
         )
     }
 
     private fun requestPermission(result: MethodChannel.Result) {
-        val version = runCatching { Shizuku.pingBinder() }.getOrDefault(0)
-        if (version <= 0) {
+        val available = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (!available) {
             result.error("shizuku_unavailable", "Shizuku is not running on this device", null)
             return
         }
@@ -165,21 +202,60 @@ object YaasShizukuInstaller {
 
     private data class ShellResult(val code: Int, val out: String, val err: String)
 
+    private fun ensureUserService(): IYaasShizukuService {
+        synchronized(userServiceLock) {
+            userService?.let { return it }
+            val ctx = activity
+                ?: throw IllegalStateException("MainActivity is not attached")
+            val args = Shizuku.UserServiceArgs(
+                android.content.ComponentName(ctx, YaasShizukuService::class.java)
+            ).daemon(false).version(1)
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var bound: IYaasShizukuService? = null
+            val conn = object : android.content.ServiceConnection {
+                override fun onServiceConnected(
+                    name: android.content.ComponentName?,
+                    service: IBinder?,
+                ) {
+                    bound = IYaasShizukuService.Stub.asInterface(service)
+                    latch.countDown()
+                }
+                override fun onServiceDisconnected(name: android.content.ComponentName?) {
+                    synchronized(userServiceLock) { userService = null }
+                }
+            }
+            userServiceArgs = args
+            userServiceConnection = conn
+            Shizuku.bindUserService(args, conn)
+            if (!latch.await(20, java.util.concurrent.TimeUnit.SECONDS)) {
+                throw IllegalStateException("Shizuku user service did not start")
+            }
+            val svc = bound ?: throw IllegalStateException("Shizuku user service binder was null")
+            userService = svc
+            return svc
+        }
+    }
+
     private fun runShizukuShell(
         script: String,
         onLine: ((String) -> Unit)? = null,
     ): ShellResult {
-        val process = Shizuku.newProcess(arrayOf("sh", "-c", script), null, null)
-        val output = StringBuilder()
-        process.inputStream.bufferedReader().useLines { lines ->
-            lines.forEach { line ->
-                output.append(line).append('\n')
-                onLine?.invoke(line)
+        val svc = ensureUserService()
+        val lines = java.util.concurrent.LinkedBlockingQueue<String>()
+        val cb = object : IYaasShizukuCallback.Stub() {
+            override fun onLine(line: String) {
+                lines.add(line)
             }
         }
-        val err = process.errorStream.bufferedReader().use { it.readText() }
-        val code = process.waitFor()
-        return ShellResult(code, output.toString(), err)
+        val code = svc.runShell(script + "\necho \"<<<YAAS_EOF>>>\"\n", cb)
+        val output = StringBuilder()
+        while (true) {
+            val line = lines.poll(30, java.util.concurrent.TimeUnit.SECONDS) ?: break
+            if (line == "<<<YAAS_EOF>>>") break
+            output.append(line).append('\n')
+            onLine?.invoke(line)
+        }
+        return ShellResult(code, output.toString(), "")
     }
 
     private fun install(apk: String, obbs: List<String>, pkgHint: String?): Boolean {

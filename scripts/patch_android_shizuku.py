@@ -28,6 +28,22 @@ PROVIDER_XML = '''    <provider
 '''
 
 
+SERVICE_XML = (
+    '    <service android:name=".YaasShizukuService" '
+    'android:exported="false" />\n'
+)
+
+CALLBACK_AIDL = '''oneway interface IYaasShizukuCallback {
+    void onLine(String line);
+}
+'''
+
+SERVICE_AIDL = '''interface IYaasShizukuService {
+    int runShell(String script, IYaasShizukuCallback cb);
+}
+'''
+
+
 def patch_manifest(manifest_path: str) -> bool:
     with open(manifest_path, encoding="utf-8") as handle:
         text = handle.read()
@@ -36,8 +52,37 @@ def patch_manifest(manifest_path: str) -> bool:
     if "</application>" not in text:
         raise SystemExit("no </application> found in " + manifest_path)
     text = text.replace("</application>", PROVIDER_XML + "</application>", 1)
+    if 'android:name=".YaasShizukuService"' not in text:
+        text = text.replace("</application>", SERVICE_XML + "</application>", 1)
     with open(manifest_path, "w", encoding="utf-8") as handle:
         handle.write(text)
+    return True
+
+
+def write_aidl(android_dir: str) -> bool:
+    """AIDL contracts for the Shizuku user service and its progress callback."""
+    import re
+
+    gradle_path = os.path.join(android_dir, "app", "build.gradle.kts")
+    text = open(gradle_path, encoding="utf-8").read()
+    match = re.search(r'namespace\s*=\s*"([^"]+)"', text)
+    if match is None:
+        print("namespace not found in", gradle_path, file=sys.stderr)
+        return False
+    pkg = match.group(1)
+    aidl_dir = os.path.join(
+        android_dir, "app", "src", "main", "aidl", *pkg.split(".")
+    )
+    os.makedirs(aidl_dir, exist_ok=True)
+    for name, body in (
+        ("IYaasShizukuCallback.aidl", CALLBACK_AIDL),
+        ("IYaasShizukuService.aidl", SERVICE_AIDL),
+    ):
+        path = os.path.join(aidl_dir, name)
+        if not os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("package " + pkg + ";\n\n" + body)
+    print("AIDL written for", pkg)
     return True
 
 
@@ -75,8 +120,9 @@ def main() -> int:
     if not os.path.exists(manifest):
         print("manifest not found:", manifest, file=sys.stderr)
         return 1
-    print("Shizuku provider injected:", patch_manifest(manifest))
+    print("manifest provider injected:", patch_manifest(manifest))
     print("Shizuku dependencies added:", patch_gradle(android_dir))
+    print("Shizuku AIDL written:", write_aidl(android_dir))
     return 0
 
 
