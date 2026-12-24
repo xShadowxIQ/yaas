@@ -258,7 +258,8 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     final size = entry.totalSize.toInt();
     final proceed = await SideloadUtils.confirmIfLowSpace(context, size);
     if (!proceed) return;
-    SideloadUtils.installApp(entry.path, true);
+    SideloadUtils.installApp(entry.path, true,
+        packageName: entry.packageName);
   }
 
   List<DownloadEntry> _sortedEntries() {

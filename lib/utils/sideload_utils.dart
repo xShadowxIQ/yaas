@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:toastification/toastification.dart';
 import '../providers/device_state.dart';
+import '../services/shizuku_installer.dart';
 import '../src/bindings/bindings.dart';
 import '../src/l10n/app_localizations.dart';
 import 'utils.dart';
@@ -38,7 +39,24 @@ class SideloadUtils {
     return marker.existsSync();
   }
 
-  static void installApp(String path, bool isDirectory) {
+  static void installApp(
+    String path,
+    bool isDirectory, {
+    String? packageName,
+  }) {
+    _installApp(path, isDirectory, packageName: packageName);
+  }
+
+  /// Standalone Quest (Shizuku) installs locally; every other setup uses the
+  /// existing Rust ADB task pipeline unchanged.
+  static Future<void> _installApp(
+    String path,
+    bool isDirectory, {
+    String? packageName,
+  }) async {
+    if (await ShizukuInstaller.tryInstall(path, packageName: packageName)) {
+      return;
+    }
     (isDirectory
             ? TaskRequest(
                 task: TaskInstallLocalApp(value: path),

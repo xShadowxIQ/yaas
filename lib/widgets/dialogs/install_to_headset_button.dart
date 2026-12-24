@@ -190,7 +190,8 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
     final size = SideloadUtils.calculateSize(path, isDirectory);
     final proceed = await SideloadUtils.confirmIfLowSpace(context, size);
     if (!proceed || !mounted) return;
-    SideloadUtils.installApp(path, isDirectory);
+    SideloadUtils.installApp(path, isDirectory,
+        packageName: widget.packageName);
   }
 
   /// Opens the wired USB-C bridge and connects over it.

@@ -1,0 +1,292 @@
+// ============================================================
+// YaasShizukuInstaller: on-device Quest installs via shizuku4quest
+//
+// A standalone Quest runs YAAS itself; there is no phone acting as an ADB
+// host. Shizuku's shell process can run `pm install -r` and write
+// `/sdcard/Android/obb/<pkg>/`, which Horizon OS v67+ blocks for ordinary
+// apps. Dart only routes here when `isQuest` is true, so a phone connected
+// to a headset over USB keeps the existing in-process ADB path.
+// ============================================================
+object YaasShizukuInstaller {
+    private const val CHANNEL = "yaas/shizuku"
+    private const val PERMISSION_REQUEST_CODE = 0x5A1A
+
+    private var channel: MethodChannel? = null
+    private var activity: MainActivity? = null
+    private var pendingPermissionResult: MethodChannel.Result? = null
+    private var running = false
+
+    private val permissionListener =
+        Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+            if (requestCode != PERMISSION_REQUEST_CODE) return@OnRequestPermissionResultListener
+            val result = pendingPermissionResult
+            pendingPermissionResult = null
+            val granted = grantResult == android.content.pm.PackageManager.PERMISSION_GRANTED
+            result?.success(granted)
+        }
+
+    fun attach(activity: MainActivity, flutterEngine: FlutterEngine) {
+        this.activity = activity
+        val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+        channel = ch
+        runCatching { Shizuku.addRequestPermissionResultListener(permissionListener) }
+        ch.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "status" -> result.success(status(activity))
+                "requestPermission" -> requestPermission(result)
+                "installSideload" -> {
+                    if (running) {
+                        result.error("install_in_progress", "An install is already running", null)
+                    } else {
+                        val apk = call.argument<String>("apkPath")
+                        val obbs = call.argument<List<String>>("obbPaths") ?: emptyList()
+                        val pkg = call.argument<String>("packageName")
+                        if (apk.isNullOrEmpty()) {
+                            result.error("invalid_apk", "Missing apkPath", null)
+                        } else {
+                            running = true
+                            Thread {
+                                try {
+                                    if (install(apk, obbs, pkg)) {
+                                        result.success(true)
+                                    } else {
+                                        result.error("install_failed", "APK install or OBB copy failed", null)
+                                    }
+                                } catch (e: Exception) {
+                                    result.error("install_error", e.message ?: e.toString(), null)
+                                } finally {
+                                    running = false
+                                }
+                            }.start()
+                        }
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    fun detach() {
+        runCatching { Shizuku.removeRequestPermissionResultListener(permissionListener) }
+        channel = null
+        activity = null
+    }
+
+    private fun postNotification(phase: String, message: String, progress: Double) {
+        val ctx = activity ?: return
+        val manager =
+            ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+            ?: return
+        val chId = "yaas_downloads"
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+            manager.getNotificationChannel(chId) == null
+        ) {
+            manager.createNotificationChannel(
+                android.app.NotificationChannel(
+                    chId,
+                    "Downloads & installs",
+                    android.app.NotificationManager.IMPORTANCE_LOW,
+                ),
+            )
+        }
+        val pct = (progress * 100).toInt().coerceIn(0, 100)
+        val builder = androidx.core.app.NotificationCompat.Builder(ctx, chId)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("YAAS install")
+            .setContentText(message)
+            .setOngoing(phase != "done" && phase != "error")
+            .setOnlyAlertOnce(true)
+            .setProgress(100, pct, phase == "installing_apk")
+        if (phase == "done" || phase == "error") {
+            manager.notify(2, builder.build())
+            manager.cancel(2)
+        } else {
+            manager.notify(2, builder.build())
+        }
+    }
+
+    private fun status(activity: MainActivity): Map<String, Any> {
+        val version = runCatching { Shizuku.pingBinder() }.getOrDefault(0)
+        val granted = version > 0 && runCatching {
+            Shizuku.checkSelfPermission() == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        val model = (android.os.Build.MODEL ?: "") + " " + (android.os.Build.PRODUCT ?: "")
+        val vrHeadTracking =
+            activity.packageManager.hasSystemFeature("android.hardware.vr.headtracking")
+        val isQuest = model.contains("quest", true) || vrHeadTracking
+        return mapOf(
+            "available" to (version > 0),
+            "permissionGranted" to granted,
+            "version" to version,
+            "isQuest" to isQuest,
+            "model" to (android.os.Build.MODEL ?: ""),
+        )
+    }
+
+    private fun requestPermission(result: MethodChannel.Result) {
+        val version = runCatching { Shizuku.pingBinder() }.getOrDefault(0)
+        if (version <= 0) {
+            result.error("shizuku_unavailable", "Shizuku is not running on this device", null)
+            return
+        }
+        if (Shizuku.checkSelfPermission() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            result.success(true)
+            return
+        }
+        pendingPermissionResult = result
+        runCatching { Shizuku.requestPermission(PERMISSION_REQUEST_CODE) }
+            .onFailure {
+                pendingPermissionResult = null
+                result.error("shizuku_error", it.message, null)
+            }
+    }
+
+    private fun emitProgress(
+        phase: String,
+        progress: Double,
+        message: String,
+        bytes: Long = 0,
+        total: Long = 0,
+    ) {
+        postNotification(phase, message, progress)
+        channel?.invokeMethod(
+            "progress",
+            mapOf(
+                "phase" to phase,
+                "progress" to progress,
+                "message" to message,
+                "bytes" to bytes,
+                "total" to total,
+            ),
+        )
+    }
+
+    private fun q(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+    private data class ShellResult(val code: Int, val out: String, val err: String)
+
+    private fun runShizukuShell(
+        script: String,
+        onLine: ((String) -> Unit)? = null,
+    ): ShellResult {
+        val process = Shizuku.newProcess(arrayOf("sh", "-c", script), null, null)
+        val output = StringBuilder()
+        process.inputStream.bufferedReader().useLines { lines ->
+            lines.forEach { line ->
+                output.append(line).append('\n')
+                onLine?.invoke(line)
+            }
+        }
+        val err = process.errorStream.bufferedReader().use { it.readText() }
+        val code = process.waitFor()
+        return ShellResult(code, output.toString(), err)
+    }
+
+    private fun install(apk: String, obbs: List<String>, pkgHint: String?): Boolean {
+        if (Shizuku.checkSelfPermission() != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            emitProgress("error", 0.0, "Shizuku permission not granted")
+            return false
+        }
+        emitProgress("installing_apk", 0.0, "Installing APK with Shizuku…")
+        val pm = runShizukuShell("pm install -r -d --user 0 ${q(apk)}")
+        val pmOut = (pm.out + pm.err).trim()
+        Log.i("YaasShizuku", "pm install: rc=${pm.code} $pmOut")
+        if (pm.code != 0 || !pmOut.contains("Success", true)) {
+            emitProgress("error", 0.0, "APK install failed: ${pmOut.take(300)}")
+            return false
+        }
+        emitProgress("installing_apk", 1.0, "APK installed")
+        if (obbs.isEmpty()) {
+            emitProgress("done", 1.0, "Install complete")
+            return true
+        }
+
+        // Prefer the package hint from the download catalog; otherwise the
+        // containing folder is usually the package (com.mazetheory.thief).
+        val parent = java.io.File(apk).parentFile?.name.orEmpty()
+        val pkg = pkgHint?.takeIf { it.isNotBlank() }
+            ?: parent.takeIf { it.matches(Regex("^[a-zA-Z0-9_.]+$")) }.orEmpty()
+        if (pkg.isEmpty()) {
+            emitProgress("error", 0.0, "Cannot determine OBB destination package")
+            return false
+        }
+
+        val totalObb = obbs.sumOf { runCatching { java.io.File(it).length() }.getOrDefault(0L) }
+        var copied = 0L
+        for ((index, obb) in obbs.withIndex()) {
+            val name = java.io.File(obb).name
+            val srcSize = runCatching { java.io.File(obb).length() }.getOrDefault(0L)
+            val relative = runCatching {
+                java.io.File(apk).parentFile?.toPath()
+                    ?.relativize(java.io.File(obb).toPath())
+                    ?.toString()
+                    ?.replace('\\', '/')
+            }.getOrDefault(null)
+            val dst = if (relative != null && relative.contains("Android/obb/")) {
+                "/sdcard/$relative"
+            } else {
+                "/sdcard/Android/obb/$pkg/$name"
+            }
+            emitProgress(
+                "copying_obb",
+                if (totalObb > 0) copied.toDouble() / totalObb else 0.0,
+                "Copying OBB ${index + 1}/${obbs.size}: $name",
+                copied,
+                totalObb,
+            )
+            // § becomes '$' after the Kotlin literal so no Kotlin string
+            // interpolation touches the shell variables.
+            val script = """
+                SRC=@Q_SRC@
+                DST=@Q_DST@
+                TMP="§DST§.yaas_partial"
+                TOTAL=@TOTAL@
+                mkdir -p "§(dirname "§DST§")§" || { echo "FAIL mkdir"; exit 1; }
+                rm -f "§TMP§"
+                cp "§SRC§" "§TMP§" &
+                CP_PID=§!
+                while kill -0 "§CP_PID§" 2>/dev/null; do
+                    SZ=§(wc -c < "§TMP§" 2>/dev/null || echo 0)
+                    echo "PROGRESS §SZ§"
+                    sleep 1
+                done
+                wait "§CP_PID§" || { echo "FAIL cp"; rm -f "§TMP§"; exit 1; }
+                SZ=§(wc -c < "§TMP§" 2>/dev/null || echo 0)
+                if [ "§SZ§" != "§TOTAL§" ]; then
+                    echo "FAIL size §SZ§ != §TOTAL§"
+                    rm -f "§TMP§"
+                    exit 1
+                fi
+                mv "§TMP§" "§DST§" || { echo "FAIL mv"; exit 1; }
+                echo "DONE §SZ§"
+            """.trimIndent()
+                .replace('§', '$')
+                .replace("@Q_SRC@", q(obb))
+                .replace("@Q_DST@", q(dst))
+                .replace("@TOTAL@", srcSize.toString())
+
+            val res = runShizukuShell(script) { line ->
+                if (line.startsWith("PROGRESS ")) {
+                    val sent = line.removePrefix("PROGRESS ").toLongOrNull() ?: 0L
+                    emitProgress(
+                        "copying_obb",
+                        if (totalObb > 0) (copied + sent).toDouble() / totalObb else 0.0,
+                        "Copying OBB ${index + 1}/${obbs.size}: $name",
+                        copied + sent,
+                        totalObb,
+                    )
+                } else if (line.startsWith("FAIL")) {
+                    Log.w("YaasShizuku", "OBB copy: $line")
+                }
+            }
+            if (res.code != 0 || !res.out.contains("DONE ")) {
+                emitProgress("error", 0.0, "OBB copy failed for $name: ${res.out.take(300)}")
+                return false
+            }
+            copied += srcSize
+            Log.i("YaasShizuku", "OBB pushed: $dst ($srcSize bytes)")
+        }
+        emitProgress("done", 1.0, "Install complete", totalObb, totalObb)
+        return true
+    }
+}

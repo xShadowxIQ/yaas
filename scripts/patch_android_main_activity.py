@@ -877,6 +877,46 @@ def add_runtime_notification_permission(source: str) -> str:
     source = source.replace(on_destroy, replacement, 1)
     return source
 
+def add_shizuku_installer(source: str) -> str:
+    """Inject the standalone-Quest Shizuku installer into MainActivity.kt."""
+    import pathlib
+
+    kt = (
+        pathlib.Path(__file__).resolve().parent
+        / "android_shizuku_installer.kt.txt"
+    ).read_text(encoding="utf-8")
+
+    import_anchor = "import io.flutter.plugin.common.MethodChannel\n"
+    assert import_anchor in source, "MethodChannel import not found"
+    source = source.replace(
+        import_anchor,
+        import_anchor + "import rikka.shizuku.Shizuku\n",
+        1,
+    )
+
+    main_anchor = "// ============================================================\n// MainActivity with multicast lock + MethodChannels\n"
+    assert main_anchor in source, "MainActivity anchor not found"
+    source = source.replace(main_anchor, kt + "\n" + main_anchor, 1)
+
+    cfg_anchor = "        // yaas/downloads channel - foreground service for downloads\n"
+    assert cfg_anchor in source, "configureFlutterEngine anchor not found"
+    source = source.replace(
+        cfg_anchor,
+        "        YaasShizukuInstaller.attach(this, flutterEngine)\n\n" + cfg_anchor,
+        1,
+    )
+
+    destroy_anchor = "    override fun onDestroy() {\n        multicastLock?.release()\n        usbBridge?.close()\n"
+    assert destroy_anchor in source, "onDestroy anchor not found"
+    source = source.replace(
+        destroy_anchor,
+        "    override fun onDestroy() {\n        YaasShizukuInstaller.detach()\n"
+        "        multicastLock?.release()\n        usbBridge?.close()\n",
+        1,
+    )
+    return source
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: patch_android_main_activity.py <MainActivity.kt>", file=sys.stderr)
@@ -896,6 +936,7 @@ def main() -> int:
 
     source = KOTLIN_TEMPLATE.format(pkg=match.group(1))
     source = add_runtime_notification_permission(source)
+    source = add_shizuku_installer(source)
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(source)
     print(source)
