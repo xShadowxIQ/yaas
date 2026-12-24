@@ -43,14 +43,12 @@ SERVICE_AIDL = '''interface IYaasShizukuService {
 }
 '''
 
-# Kotlin must not compile before AIDL has generated the Java stubs for the
-# UserService binder and its progress callback.
-GRADLE_TASK_DEPS = '''
-tasks.matching { it.name == "compileReleaseKotlin" }.configureEach {
-    dependsOn("compileReleaseAidl")
-}
-tasks.matching { it.name == "compileDebugKotlin" }.configureEach {
-    dependsOn("compileDebugAidl")
+# AGP 8.12 does not create the AIDL compile task unless the feature is enabled.
+GRADLE_AIDL_FEATURE = '''
+android {
+    buildFeatures {
+        aidl = true
+    }
 }
 '''
 
@@ -117,7 +115,7 @@ def patch_gradle(android_dir: str) -> bool:
             at = match.end()
             text = text[:at] + "\n    " + DEPS + text[at:]
         with open(gradle_path, "w", encoding="utf-8") as handle:
-            handle.write(text.rstrip() + GRADLE_TASK_DEPS)
+            handle.write(text.rstrip() + GRADLE_AIDL_FEATURE)
         return True
     return False
 
