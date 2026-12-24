@@ -42,6 +42,8 @@ def patch_manifest(manifest_path: str) -> bool:
 
 
 def patch_gradle(android_dir: str) -> bool:
+    import re
+
     for name in ("build.gradle.kts", "build.gradle"):
         gradle_path = os.path.join(android_dir, "app", name)
         if not os.path.exists(gradle_path):
@@ -50,9 +52,13 @@ def patch_gradle(android_dir: str) -> bool:
             text = handle.read()
         if "dev.rikka.shizuku" in text:
             return False
-        if "dependencies {" not in text:
+        match = re.search(r"dependencies\s*\{", text)
+        if match is None:
+            print("no dependencies block in", gradle_path, file=sys.stderr)
+            print(text[:1200], file=sys.stderr)
             return False
-        text = text.replace("dependencies {", "dependencies {\n    " + DEPS, 1)
+        at = match.end()
+        text = text[:at] + "\n    " + DEPS + text[at:]
         with open(gradle_path, "w", encoding="utf-8") as handle:
             handle.write(text)
         return True

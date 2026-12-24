@@ -243,6 +243,7 @@ jobs:
           echo "patching $KT"
           python3 scripts/patch_android_main_activity.py "$KT"
           python3 scripts/patch_android_shizuku.py android
+          grep -n "dev.rikka.shizuku" android/app/build.gradle.kts || true
           sed -n "75,95p" "$KT"  # diagnostics
 
       - name: Test new-repo download pipeline (real Rust core vs mock source server)
