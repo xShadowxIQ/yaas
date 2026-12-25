@@ -14,6 +14,7 @@ import '../../src/bindings/bindings.dart';
 import 'package:rinf/rinf.dart';
 import '../../src/l10n/app_localizations.dart';
 import '../../providers/device_state.dart';
+import '../../providers/shizuku_state.dart';
 import '../../providers/cloud_apps_state.dart';
 import '../../utils/utils.dart';
 import 'cloud_app_list.dart';
@@ -286,13 +287,14 @@ class _CloudAppDetailsDialogState extends State<CloudAppDetailsDialog> {
             ],
           ),
         ),
-        Consumer<DeviceState>(builder: (context, deviceState, _) {
+        Consumer2<DeviceState, ShizukuState>(builder: (context, deviceState, shizukuState, _) {
+          final canInstall = deviceState.isConnected || shizukuState.ready;
           return FilledButton.icon(
-            onPressed: deviceState.isConnected
+            onPressed: canInstall
                 ? () => widget.onInstall(context)
                 : null,
             icon: const Icon(Icons.install_mobile),
-            label: Text(deviceState.isConnected
+            label: Text(canInstall
                 ? l10n.downloadAndInstall
                 : l10n.downloadAndInstallNotConnected),
           );

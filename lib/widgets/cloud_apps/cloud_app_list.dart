@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../providers/device_state.dart';
+import '../../providers/shizuku_state.dart';
 import '../../src/bindings/bindings.dart';
 import '../../providers/settings_state.dart';
 import '../../src/l10n/app_localizations.dart';
@@ -273,16 +274,17 @@ class CloudAppListItem extends StatelessWidget {
           },
         ),
         const SizedBox(width: 8),
-        Consumer<DeviceState>(
-          builder: (context, deviceState, _) {
+        Consumer2<DeviceState, ShizukuState>(
+          builder: (context, deviceState, shizukuState, _) {
+            final canInstall = deviceState.isConnected || shizukuState.ready;
             return Tooltip(
-              message: deviceState.isConnected
+              message: canInstall
                   ? l10n.downloadAndInstall
                   : l10n.downloadAndInstallNotConnected,
               child: OutlinedButton.icon(
                 icon: const Icon(Icons.install_mobile),
                 label: Text(l10n.install),
-                onPressed: deviceState.isConnected
+                onPressed: canInstall
                     ? () => _handleInstall(context)
                     : null,
               ),
@@ -362,15 +364,17 @@ class CloudAppListItem extends StatelessWidget {
                   );
                 },
               ),
-              Consumer<DeviceState>(
-                builder: (context, deviceState, _) {
+              Consumer2<DeviceState, ShizukuState>(
+                builder: (context, deviceState, shizukuState, _) {
+                  final canInstall =
+                      deviceState.isConnected || shizukuState.ready;
                   return IconButton.filledTonal(
                     visualDensity: VisualDensity.compact,
-                    tooltip: deviceState.isConnected
+                    tooltip: canInstall
                         ? l10n.downloadAndInstall
                         : l10n.downloadAndInstallNotConnected,
                     icon: const Icon(Icons.install_mobile),
-                    onPressed: deviceState.isConnected
+                    onPressed: canInstall
                         ? () => _handleInstall(context)
                         : null,
                   );
