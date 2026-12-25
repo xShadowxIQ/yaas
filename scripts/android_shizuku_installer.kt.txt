@@ -218,7 +218,7 @@ object YaasShizukuInstaller {
         )
     }
 
-    private fun q(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+    private fun q(value: String): String = "'" + value.replace("'", "'\''") + "'"
 
     private data class ShellResult(val code: Int, val out: String, val err: String)
 
@@ -335,26 +335,27 @@ object YaasShizukuInstaller {
             val script = """
                 SRC=@Q_SRC@
                 DST=@Q_DST@
-                TMP="§DST§.yaas_partial"
+                TMP="§DST.yaas_partial"
                 TOTAL=@TOTAL@
-                mkdir -p "§(dirname "§DST§")§" || { echo "FAIL mkdir"; exit 1; }
-                rm -f "§TMP§"
-                cp "§SRC§" "§TMP§" &
+                mkdir -p "§(dirname "§DST")" || { echo "FAIL mkdir"; exit 1; }
+                rm -f "§TMP"
+                touch "§TMP" || { echo "FAIL touch"; exit 1; }
+                cp "§SRC" "§TMP" &
                 CP_PID=§!
-                while kill -0 "§CP_PID§" 2>/dev/null; do
-                    SZ=§(wc -c < "§TMP§" 2>/dev/null || echo 0)
-                    echo "PROGRESS §SZ§"
+                while kill -0 "§CP_PID" 2>/dev/null; do
+                    SZ=§(wc -c < "§TMP" 2>/dev/null || echo 0)
+                    echo "PROGRESS §SZ"
                     sleep 1
                 done
-                wait "§CP_PID§" || { echo "FAIL cp"; rm -f "§TMP§"; exit 1; }
-                SZ=§(wc -c < "§TMP§" 2>/dev/null || echo 0)
-                if [ "§SZ§" != "§TOTAL§" ]; then
-                    echo "FAIL size §SZ§ != §TOTAL§"
-                    rm -f "§TMP§"
+                wait "§CP_PID" || { echo "FAIL cp"; rm -f "§TMP"; exit 1; }
+                SZ=§(wc -c < "§TMP" 2>/dev/null || echo 0)
+                if [ "§SZ" != "§TOTAL" ]; then
+                    echo "FAIL size §SZ != §TOTAL"
+                    rm -f "§TMP"
                     exit 1
                 fi
-                mv "§TMP§" "§DST§" || { echo "FAIL mv"; exit 1; }
-                echo "DONE §SZ§"
+                mv "§TMP" "§DST" || { echo "FAIL mv"; exit 1; }
+                echo "DONE §SZ"
             """.trimIndent()
                 .replace('§', '$')
                 .replace("@Q_SRC@", q(obb))
