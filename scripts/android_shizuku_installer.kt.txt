@@ -1,24 +1,20 @@
 // ============================================================
-// YaasShizukuService: runs inside Shizuku's server process as
-// shell (UID 2000), where `pm install` and /sdcard/Android/obb/
-// writes are allowed. Shizuku v13 removed the public newProcess(),
-// so a UserService + AIDL callback is the supported way to stream
-// a long-running shell command's output.
+// YaasShizukuService: Shizuku's UserService is loaded directly as an IBinder
+// (NOT a manifest-declared Android Service) and runs in the Shizuku server
+// process as shell (UID 2000), where `pm install` and /sdcard/Android/obb/
+// writes are allowed. Shizuku v13 removed the public newProcess(), so a
+// UserService + AIDL callback is the supported way to stream shell output.
 // ============================================================
-class YaasShizukuService : Service() {
-    private val binder = object : IYaasShizukuService.Stub() {
-        override fun runShell(script: String, cb: IYaasShizukuCallback?): Int {
-            val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", script))
-            process.inputStream.bufferedReader().useLines { lines ->
-                lines.forEach { line -> cb?.onLine(line) }
-            }
-            val err = process.errorStream.bufferedReader().use { it.readText() }
-            if (err.isNotBlank()) cb?.onLine("STDERR ${err.take(400)}")
-            return process.waitFor()
+class YaasShizukuService : IYaasShizukuService.Stub() {
+    override fun runShell(script: String, cb: IYaasShizukuCallback?): Int {
+        val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", script))
+        process.inputStream.bufferedReader().useLines { lines ->
+            lines.forEach { line -> cb?.onLine(line) }
         }
+        val err = process.errorStream.bufferedReader().use { it.readText() }
+        if (err.isNotBlank()) cb?.onLine("STDERR ${err.take(400)}")
+        return process.waitFor()
     }
-
-    override fun onBind(intent: Intent?): IBinder = binder
 }
 
 // ============================================================
@@ -209,7 +205,7 @@ object YaasShizukuInstaller {
                 ?: throw IllegalStateException("MainActivity is not attached")
             val args = Shizuku.UserServiceArgs(
                 android.content.ComponentName(ctx, YaasShizukuService::class.java)
-            ).daemon(false).version(1)
+            ).daemon(false).version(1).tag("yaas-shizuku-service")
             val latch = java.util.concurrent.CountDownLatch(1)
             var bound: IYaasShizukuService? = null
             val conn = object : android.content.ServiceConnection {

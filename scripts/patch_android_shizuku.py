@@ -28,11 +28,8 @@ PROVIDER_XML = '''    <provider
 '''
 
 
-SERVICE_XML = (
-    '    <service android:name=".YaasShizukuService" '
-    'android:exported="false" />\n'
-)
-
+# UserService is loaded by Shizuku as an IBinder, not started via the
+# manifest as a normal Android Service.
 CALLBACK_AIDL = '''oneway interface IYaasShizukuCallback {
     void onLine(String line);
 }
@@ -61,8 +58,6 @@ def patch_manifest(manifest_path: str) -> bool:
     if "</application>" not in text:
         raise SystemExit("no </application> found in " + manifest_path)
     text = text.replace("</application>", PROVIDER_XML + "</application>", 1)
-    if 'android:name=".YaasShizukuService"' not in text:
-        text = text.replace("</application>", SERVICE_XML + "</application>", 1)
     with open(manifest_path, "w", encoding="utf-8") as handle:
         handle.write(text)
     return True
