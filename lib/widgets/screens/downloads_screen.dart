@@ -8,6 +8,7 @@ import '../../utils/sideload_utils.dart';
 import '../../src/bindings/bindings.dart';
 import '../../src/l10n/app_localizations.dart';
 import '../../providers/device_state.dart';
+import '../../providers/shizuku_state.dart';
 import '../../providers/cloud_apps_state.dart';
 import '../../providers/app_state.dart';
 import '../../utils/utils.dart';
@@ -816,21 +817,22 @@ class _DownloadTile extends StatelessWidget {
           onPressed: onOpenFolder,
         ),
         SizedBox(width: compact ? 0 : 8),
-        Consumer<DeviceState>(
-          builder: (context, deviceState, _) {
+        Consumer2<DeviceState, ShizukuState>(
+          builder: (context, deviceState, shizukuState, _) {
+            final canInstall = deviceState.isConnected || shizukuState.ready;
             if (compact) {
               // Icon-only install on phones: the labeled pill is ~130dp wide
               // and, combined with the icon buttons, overflowed the screen.
               return IconButton.filledTonal(
-                tooltip: deviceState.isConnected
+                tooltip: canInstall
                     ? l10n.install
                     : l10n.connectDeviceToInstall,
                 icon: const Icon(Icons.install_mobile),
                 visualDensity: VisualDensity.compact,
-                onPressed: deviceState.isConnected ? onInstall : null,
+                onPressed: canInstall ? onInstall : null,
               );
             }
-            if (!deviceState.isConnected) {
+            if (!canInstall) {
               return Tooltip(
                 message: l10n.connectDeviceToInstall,
                 child: FilledButton.icon(

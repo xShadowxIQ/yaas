@@ -20,6 +20,7 @@ import 'widgets/screens/error_screen.dart';
 import 'widgets/screens/first_run_setup_screen.dart';
 import 'widgets/common/drag_drop_overlay.dart';
 import 'providers/device_state.dart';
+import 'providers/shizuku_state.dart';
 import 'providers/adb_state.dart';
 import 'providers/casting_state.dart';
 import 'providers/cloud_apps_state.dart';
@@ -105,6 +106,10 @@ void main() async {
     MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => DeviceState()),
+        ChangeNotifierProvider(
+          lazy: false,
+          create: (_) => ShizukuState()..refresh(),
+        ),
         ChangeNotifierProvider(create: (_) => AdbStateProvider()),
         ChangeNotifierProvider(create: (_) => CastingState()),
         ChangeNotifierProvider(create: (_) => AppState()),

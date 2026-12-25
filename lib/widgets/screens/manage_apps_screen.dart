@@ -5,6 +5,7 @@ import '../../src/l10n/app_localizations.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../../providers/device_state.dart';
+import '../../providers/shizuku_state.dart';
 import '../../providers/cloud_apps_state.dart';
 import '../../providers/app_state.dart';
 import '../../src/bindings/bindings.dart';
@@ -873,10 +874,10 @@ class _ManageAppsScreenState extends State<ManageAppsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Consumer2<DeviceState, CloudAppsState>(
-      builder: (context, deviceState, cloudAppsState, _) {
+    return Consumer3<DeviceState, CloudAppsState, ShizukuState>(
+      builder: (context, deviceState, cloudAppsState, shizukuState, _) {
         final l10n = AppLocalizations.of(context);
-        if (!deviceState.isConnected) {
+        if (!deviceState.isConnected && !shizukuState.ready) {
           return PageScaffold(
             title: l10n.installedAppsTitle,
             body: const NoDeviceConnectedIndicator(),

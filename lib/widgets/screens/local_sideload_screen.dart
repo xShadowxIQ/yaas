@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../../providers/device_state.dart';
+import '../../providers/shizuku_state.dart';
 import '../../utils/sideload_utils.dart';
 import '../../providers/app_state.dart';
 import '../../src/l10n/app_localizations.dart';
@@ -120,10 +121,10 @@ class _LocalSideloadScreenState extends State<LocalSideloadScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Consumer<DeviceState>(
-      builder: (context, deviceState, _) {
+    return Consumer2<DeviceState, ShizukuState>(
+      builder: (context, deviceState, shizukuState, _) {
         final l10n = AppLocalizations.of(context);
-        if (!deviceState.isConnected) {
+        if (!deviceState.isConnected && !shizukuState.ready) {
           return PageScaffold(
             title: l10n.navSideload,
             body: const NoDeviceConnectedIndicator(),

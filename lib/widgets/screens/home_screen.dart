@@ -3,6 +3,7 @@ import 'package:flutter_svg/svg.dart';
 import 'package:proper_filesize/proper_filesize.dart';
 import 'package:provider/provider.dart';
 import '../../providers/device_state.dart';
+import '../../providers/shizuku_state.dart';
 import '../../src/bindings/bindings.dart' hide Unit;
 import '../../src/l10n/app_localizations.dart';
 import '../device/device_actions.dart';
@@ -31,8 +32,9 @@ class HomeScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final device = context.watch<DeviceState>();
+    final shizukuReady = context.watch<ShizukuState>().ready;
     final title = AppLocalizations.of(context).navHome;
-    if (!device.isConnected) {
+    if (!device.isConnected && !shizukuReady) {
       return PageScaffold(
         title: title,
         body: const NoDeviceConnectedIndicator(),

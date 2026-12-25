@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import '../../providers/device_state.dart';
+import '../../providers/shizuku_state.dart';
 import '../../utils/sideload_utils.dart';
 import '../../src/l10n/app_localizations.dart';
 
@@ -136,12 +137,12 @@ class _DragDropOverlayState extends State<DragDropOverlay> {
     if (Platform.isAndroid) {
       return widget.child;
     }
-    return Consumer<DeviceState>(
-      builder: (context, deviceState, _) {
+    return Consumer2<DeviceState, ShizukuState>(
+      builder: (context, deviceState, shizukuState, _) {
         final l10n = AppLocalizations.of(context);
         final theme = Theme.of(context);
         final colorScheme = theme.colorScheme;
-        final isConnected = deviceState.isConnected;
+        final isConnected = deviceState.isConnected || shizukuState.ready;
         final mainDropSection = isConnected
             ? _buildDropSection(
                 context: context,

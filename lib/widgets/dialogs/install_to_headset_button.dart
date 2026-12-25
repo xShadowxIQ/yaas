@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import 'package:rinf/rinf.dart';
 
 import '../../providers/device_state.dart';
+import '../../providers/shizuku_state.dart';
 import '../../services/usb_autoconnect.dart';
 import '../../src/bindings/bindings.dart';
 import '../../src/l10n/app_localizations.dart';
@@ -145,6 +146,14 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
     if (_busy) return;
     final l10n = AppLocalizations.of(context);
 
+    // Standalone Quest with shizuku4quest: there is no ADB device/server at
+    // all, so install on-device via Shizuku (APK + OBB) instead of prompting
+    // to connect an ADB endpoint.
+    if (Platform.isAndroid && context.read<ShizukuState>().ready) {
+      await _installViaShizuku(l10n);
+      return;
+    }
+
     // In-process session (#8/#13): install straight over the held connection.
     //
     // On Android this is the ONLY working path: there is no adb server, so
@@ -177,6 +186,27 @@ class _InstallToHeadsetButtonState extends State<InstallToHeadsetButton> {
     if (_entries == null) {
       // Wait for the catalog response; fall through to the no-path dialog if
       // nothing arrives.
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      if (!mounted) return;
+    }
+    final path = _resolveSideloadPath();
+    if (!mounted) return;
+    if (path == null) {
+      _showNoSideloadPath(l10n, widget.packageName);
+      return;
+    }
+    final isDirectory = SideloadUtils.isDirectoryValid(path);
+    final size = SideloadUtils.calculateSize(path, isDirectory);
+    final proceed = await SideloadUtils.confirmIfLowSpace(context, size);
+    if (!proceed || !mounted) return;
+    SideloadUtils.installApp(path, isDirectory,
+        packageName: widget.packageName);
+  }
+
+  /// Installs the resolved APK + OBBs via the on-device Shizuku UserService.
+  Future<void> _installViaShizuku(AppLocalizations l10n) async {
+    _requestEntries();
+    if (_entries == null) {
       await Future<void>.delayed(const Duration(milliseconds: 400));
       if (!mounted) return;
     }

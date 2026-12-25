@@ -8,6 +8,7 @@ import '../../providers/cloud_apps_state.dart';
 import '../../providers/app_state.dart';
 import '../../src/bindings/bindings.dart';
 import '../../providers/device_state.dart';
+import '../../providers/shizuku_state.dart';
 import '../../providers/settings_state.dart';
 import '../../utils/utils.dart';
 import '../../utils/sideload_utils.dart';
@@ -782,10 +783,10 @@ class _DownloadAppsScreenState extends State<DownloadAppsScreen> {
             label: Text(l10n.downloadSelected),
           ),
           const SizedBox(width: 8),
-          Consumer<DeviceState>(
-            builder: (context, deviceState, _) {
+          Consumer2<DeviceState, ShizukuState>(
+            builder: (context, deviceState, shizukuState, _) {
               return FilledButton.icon(
-                onPressed: deviceState.isConnected
+                onPressed: deviceState.isConnected || shizukuState.ready
                     ? () async {
                         // Collect all downgrades first
                         final downgrades =

@@ -14,6 +14,14 @@ import 'package:flutter/services.dart';
 class ShizukuInstaller {
   static const MethodChannel _channel = MethodChannel('yaas/shizuku');
 
+  /// Whether this device is a standalone Quest with Shizuku paired + granted.
+  static final ValueNotifier<bool> readyNotifier = ValueNotifier<bool>(false);
+
+  static Future<void> refreshReady() async {
+    final value = await isStandaloneQuestReady();
+    if (readyNotifier.value != value) readyNotifier.value = value;
+  }
+
   static bool _handlerRegistered = false;
 
   /// Shizuku status plus standalone-Quest detection from the Android side.
@@ -115,6 +123,7 @@ class ShizukuInstaller {
 
     if (s['permissionGranted'] != true) {
       final granted = await requestPermission();
+      await refreshReady();
       if (!granted) {
         debugPrint('Shizuku permission denied; cannot install on-device');
         // Still handled: don't silently fall back to pushing from a headset to
