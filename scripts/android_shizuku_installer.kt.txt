@@ -8,11 +8,21 @@
 class YaasShizukuService : IYaasShizukuService.Stub() {
     override fun runShell(script: String, cb: IYaasShizukuCallback?): Int {
         val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", script))
+        // Drain stderr concurrently so a verbose shell error cannot block
+        // stdout (and the progress callback) on a full pipe buffer.
+        val err = java.util.concurrent.CompletableFuture<String>()
+        val errThread = Thread {
+            process.errorStream.bufferedReader().use { reader ->
+                err.complete(reader.readText())
+            }
+        }
+        errThread.start()
         process.inputStream.bufferedReader().useLines { lines ->
             lines.forEach { line -> cb?.onLine(line) }
         }
-        val err = process.errorStream.bufferedReader().use { it.readText() }
-        if (err.isNotBlank()) cb?.onLine("STDERR ${err.take(400)}")
+        errThread.join(5000)
+        val stderr = err.getNow("")
+        if (stderr.isNotBlank()) cb?.onLine("STDERR ${stderr.take(400)}")
         return process.waitFor()
     }
 }
@@ -45,6 +55,13 @@ object YaasShizukuInstaller {
             val result = pendingPermissionResult
             pendingPermissionResult = null
             val granted = grantResult == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                emitProgress(
+                    "error",
+                    0.0,
+                    "Shizuku permission denied — grant it to YAAS in shizuku4quest to install",
+                )
+            }
             result?.success(granted)
         }
 
@@ -125,12 +142,14 @@ object YaasShizukuInstaller {
         val pct = (progress * 100).toInt().coerceIn(0, 100)
         val builder = androidx.core.app.NotificationCompat.Builder(ctx, chId)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("YAAS install")
+            .setContentTitle(if (phase == "error") "YAAS install failed" else "YAAS install")
             .setContentText(message)
             .setOngoing(phase != "done" && phase != "error")
+            .setAutoCancel(phase == "error")
             .setOnlyAlertOnce(true)
             .setProgress(100, pct, phase == "installing_apk")
-        if (phase == "done" || phase == "error") {
+        // Keep error notifications visible; only clear the success notification.
+        if (phase == "done") {
             manager.notify(2, builder.build())
             manager.cancel(2)
         } else {
@@ -159,6 +178,7 @@ object YaasShizukuInstaller {
     private fun requestPermission(result: MethodChannel.Result) {
         val available = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!available) {
+            emitProgress("error", 0.0, "Shizuku is not running — start shizuku4quest first")
             result.error("shizuku_unavailable", "Shizuku is not running on this device", null)
             return
         }
