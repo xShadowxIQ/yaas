@@ -377,6 +377,11 @@ class _DownloadAppsScreenState extends State<DownloadAppsScreen> {
   }) async {
     final proceed = await SideloadUtils.confirmIfLowSpace(context, size);
     if (!proceed) return;
+    if (context.read<ShizukuState>().ready) {
+      context.read<ShizukuState>().startDownloadInstall(
+            fullName: appFullName, truePackageName: truePackageName);
+      return;
+    }
     TaskRequest(
       task: TaskDownloadInstall(
         fullName: appFullName,
@@ -826,14 +831,23 @@ class _DownloadAppsScreenState extends State<DownloadAppsScreen> {
                           for (final item in downgrades) item.target.fullName,
                         };
                         for (final app in selectedApps) {
-                          TaskRequest(
-                            task: TaskDownloadInstall(
+                          final shizuku = context.read<ShizukuState>();
+                          if (shizuku.ready) {
+                            shizuku.startDownloadInstall(
                               fullName: app.app.fullName,
                               truePackageName: app.app.truePackageName,
-                              clearData: clearDowngradeData &&
-                                  downgradeFullNames.contains(app.app.fullName),
-                            ),
-                          ).sendSignalToRust();
+                            );
+                          } else {
+                            TaskRequest(
+                              task: TaskDownloadInstall(
+                                fullName: app.app.fullName,
+                                truePackageName: app.app.truePackageName,
+                                clearData: clearDowngradeData &&
+                                    downgradeFullNames
+                                        .contains(app.app.fullName),
+                              ),
+                            ).sendSignalToRust();
+                          }
                         }
                         _clearSelection();
                       }

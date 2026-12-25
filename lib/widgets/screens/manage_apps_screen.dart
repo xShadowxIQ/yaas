@@ -584,6 +584,12 @@ class _ManageAppsScreenState extends State<ManageAppsScreen> {
   }) async {
     final proceed = await SideloadUtils.confirmIfLowSpace(context, size);
     if (!proceed) return;
+    final shizuku = context.read<ShizukuState>();
+    if (shizuku.ready) {
+      shizuku.startDownloadInstall(
+          fullName: appFullName, truePackageName: truePackageName);
+      return;
+    }
     TaskRequest(
       task: TaskDownloadInstall(
         fullName: appFullName,
