@@ -19,7 +19,7 @@ class ShizukuState extends ChangeNotifier {
     _taskSub = TaskProgress.rustSignalStream.listen(_onTaskProgress);
   }
 
-  final StreamSubscription<RustSignalPack<TaskProgress>> _taskSub;
+  late final StreamSubscription<RustSignalPack<TaskProgress>> _taskSub;
   final Map<String, String> _pendingInstalls = {};
 
   bool get ready => ShizukuInstaller.readyNotifier.value;
@@ -33,12 +33,14 @@ class ShizukuState extends ChangeNotifier {
   /// Rust's `TaskDownloadInstall` calls `adb_service.current_device()` after
   /// the download, which always fails on a standalone Quest. Use a plain
   /// `TaskDownload` here and install the completed folder on the Dart side.
- void startDownloadInstall({
+  void startDownloadInstall({
     required String fullName,
     required String truePackageName,
   }) {
     _pendingInstalls[fullName] = truePackageName;
-    TaskDownload(field0: fullName, field1: truePackageName).sendSignalToRust();
+    TaskRequest(
+      task: TaskDownload(field0: fullName, field1: truePackageName),
+    ).sendSignalToRust();
   }
 
   void _onTaskProgress(RustSignalPack<TaskProgress> event) {
@@ -57,10 +59,9 @@ class ShizukuState extends ChangeNotifier {
   Future<void> _installDownloaded(
     String fullName,
     String packageName,
- ) async {
+  ) async {
     final leaf = packageName.toLowerCase().split('.').last;
-    final sub = GetDownloadsResponse.rustSignalStream.listen((event) async {
-      await sub.cancel();
+    GetDownloadsResponse.rustSignalStream.take(1).listen((event) {
       final entries = event.message.entries;
       DownloadEntry? match;
       for (final e in entries) {
