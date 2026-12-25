@@ -23,7 +23,11 @@ class YaasShizukuService : IYaasShizukuService.Stub() {
         errThread.join(5000)
         val stderr = err.getNow("")
         if (stderr.isNotBlank()) cb?.onLine("STDERR ${stderr.take(400)}")
-        return process.waitFor()
+        val code = process.waitFor()
+        // Explicit end-of-stream sentinel so the caller never waits on a poll
+        // timeout when the shell exits early (e.g. `pm install` fails).
+        cb?.onLine("<<<YAAS_EOF>>>")
+        return code
     }
 }
 
@@ -263,10 +267,10 @@ object YaasShizukuInstaller {
                 lines.add(line)
             }
         }
-        val code = svc.runShell(script + "\necho \"<<<YAAS_EOF>>>\"\n", cb)
+        val code = svc.runShell(script, cb)
         val output = StringBuilder()
         while (true) {
-            val line = lines.poll(30, java.util.concurrent.TimeUnit.SECONDS) ?: break
+            val line = lines.poll(5, java.util.concurrent.TimeUnit.SECONDS) ?: break
             if (line == "<<<YAAS_EOF>>>") break
             output.append(line).append('\n')
             onLine?.invoke(line)
