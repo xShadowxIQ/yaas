@@ -89,8 +89,15 @@ def write_aidl(android_dir: str) -> bool:
     ):
         path = os.path.join(aidl_dir, name)
         if not os.path.exists(path):
+            body_text = body
+            if name == "IYaasShizukuService.aidl":
+                # AIDL requires an explicit import even for same-package types.
+                body_text = body.replace(
+                    "interface IYaasShizukuService",
+                    "import " + pkg + ".IYaasShizukuCallback;\n\ninterface IYaasShizukuService",
+                )
             with open(path, "w", encoding="utf-8") as handle:
-                handle.write("package " + pkg + ";\n\n" + body)
+                handle.write("package " + pkg + ";\n\n" + body_text)
     print("AIDL written for", pkg)
     return True
 
